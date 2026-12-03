@@ -11,18 +11,121 @@
 //! so callers must save [`taskbar_state`] before hiding and put it back with
 //! [`set_taskbar_state`] when restoring.
 //!
-//! These functions only use window handles owned by Explorer; nothing here
-//! needs releasing, so no RAII wrappers are involved. Window visibility is
-//! changed with `ShowWindowAsync`, which never blocks even if Explorer is hung.
+//! Auto-hide has a side effect: Explorer slides an auto-hidden taskbar back
+//! in when the mouse touches its screen edge, and it also re-shows the
+//! taskbar for the Win key or display changes. [`TaskbarWatch`] reports every
+//! time that happens, so the caller can hide it again straight away.
+//!
+//! The finding/hiding functions only use window handles owned by Explorer;
+//! nothing there needs releasing. Window visibility is changed with
+//! `ShowWindowAsync`, which never blocks even if Explorer is hung.
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Foundation::{HWND, LPARAM};
+use windows::Win32::UI::Accessibility::HWINEVENTHOOK;
 use windows::Win32::UI::Shell::{
     ABM_GETSTATE, ABM_SETSTATE, ABS_ALWAYSONTOP, ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, SW_HIDE, SW_SHOWNA, ShowWindowAsync,
+    CHILDID_SELF, EVENT_OBJECT_SHOW, FindWindowExW, FindWindowW, GetClassNameW,
+    GetWindowThreadProcessId, OBJID_WINDOW, SW_HIDE, SW_SHOWNA, ShowWindowAsync,
 };
 use windows::core::w;
+
+use crate::message_loop::{LoopEvent, post_event_and_wake};
+use crate::shellhook::WinEventHook;
+
+/// Set once by [`block_hiding`]; from then on [`hide_taskbars`] does nothing.
+///
+/// Emergency restores (crash on any thread, console closed, session end) run
+/// outside the normal shutdown order, while the UI thread may still react to
+/// [`TaskbarWatch`] events. This one-way switch guarantees nothing hides the
+/// taskbar again after such a restore.
+static HIDING_BLOCKED: AtomicBool = AtomicBool::new(false);
+
+/// Permanently stops this process from hiding Explorer's taskbars. Call it
+/// first in every emergency restore path, before showing the taskbars.
+pub fn block_hiding() {
+    HIDING_BLOCKED.store(true, Ordering::SeqCst);
+}
+
+/// Window class of the taskbar on the primary monitor.
+const PRIMARY_CLASS: &str = "Shell_TrayWnd";
+/// Window class of the taskbar on every other monitor.
+const SECONDARY_CLASS: &str = "Shell_SecondaryTrayWnd";
+
+/// Reports Explorer showing one of its taskbars as
+/// [`LoopEvent::ExplorerTaskbarShown`]. Stops when dropped.
+///
+/// Only events from Explorer's process are requested, so the shell isn't
+/// woken for windows appearing in other apps. If Explorer restarts, its new
+/// process isn't watched; that case is handled through `TaskbarCreated`.
+#[derive(Debug)]
+pub struct TaskbarWatch {
+    /// The WinEvent registration, removed on drop.
+    _hook: WinEventHook,
+}
+
+impl TaskbarWatch {
+    /// Starts watching on the calling thread, which must run
+    /// [`crate::message_loop::run`]. Returns `None` if Explorer's taskbar
+    /// doesn't exist or Windows refuses the registration.
+    #[must_use]
+    pub fn start() -> Option<Self> {
+        let tray = primary_taskbar()?;
+        let mut process = 0;
+        // SAFETY: `tray` is a window handle just returned by FindWindow and
+        // `process` is a live local; a stale handle just yields 0.
+        unsafe { GetWindowThreadProcessId(tray, Some(&raw mut process)) };
+        if process == 0 {
+            return None;
+        }
+        let hook = WinEventHook::register(
+            EVENT_OBJECT_SHOW,
+            EVENT_OBJECT_SHOW,
+            process,
+            taskbar_shown_callback,
+        )?;
+        Some(Self { _hook: hook })
+    }
+}
+
+/// Called by Windows on the watching thread whenever something in Explorer's
+/// process becomes visible; reports it only if it is a taskbar window.
+unsafe extern "system" fn taskbar_shown_callback(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    let whole_window =
+        id_object == OBJID_WINDOW.0 && u32::try_from(id_child).is_ok_and(|id| id == CHILDID_SELF);
+    if whole_window && is_taskbar_window(hwnd) {
+        // The callback runs while the loop waits, so the loop must be woken.
+        post_event_and_wake(LoopEvent::ExplorerTaskbarShown);
+    }
+}
+
+/// Whether `hwnd` is one of Explorer's taskbar windows (by window class).
+fn is_taskbar_window(hwnd: HWND) -> bool {
+    let mut buffer = [0u16; 64];
+    // SAFETY: `buffer` is a live local array; the call writes at most its
+    // length and returns how many characters it wrote (0 on failure).
+    let length = unsafe { GetClassNameW(hwnd, &mut buffer) };
+    let Some(name) = usize::try_from(length).ok().and_then(|n| buffer.get(..n)) else {
+        return false;
+    };
+    is_taskbar_class(&String::from_utf16_lossy(name))
+}
+
+/// Whether a window class name is one of Explorer's taskbar classes.
+fn is_taskbar_class(name: &str) -> bool {
+    name == PRIMARY_CLASS || name == SECONDARY_CLASS
+}
 
 /// Explorer's taskbar behaviour settings that Tessera changes while running.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,10 +186,14 @@ pub fn set_taskbar_state(state: TaskbarState) -> bool {
     true
 }
 
-/// Hides every Explorer taskbar (all monitors). Returns how many were found.
+/// Hides every Explorer taskbar (all monitors). Returns how many were hidden:
+/// 0 after [`block_hiding`].
 ///
 /// Doesn't change auto-hide; see the module docs for the full hide sequence.
 pub fn hide_taskbars() -> usize {
+    if HIDING_BLOCKED.load(Ordering::SeqCst) {
+        return 0;
+    }
     set_taskbars_visible(false)
 }
 
@@ -174,6 +281,20 @@ mod tests {
         let state = TaskbarState::from_bits(0xF0 | ABS_AUTOHIDE);
         assert!(state.auto_hide);
         assert!(!state.always_on_top);
+    }
+
+    #[test]
+    fn only_taskbar_classes_count_as_taskbars() {
+        assert!(is_taskbar_class("Shell_TrayWnd"));
+        assert!(is_taskbar_class("Shell_SecondaryTrayWnd"));
+        assert!(!is_taskbar_class("CabinetWClass")); // a File Explorer window
+        assert!(!is_taskbar_class("shell_traywnd"));
+    }
+
+    #[test]
+    #[ignore = "needs a running Explorer; run manually with --ignored on Windows"]
+    fn watching_explorer_taskbars_starts_when_explorer_runs() {
+        assert!(TaskbarWatch::start().is_some());
     }
 
     #[test]

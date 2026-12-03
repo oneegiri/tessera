@@ -25,6 +25,9 @@ pub fn install_panic_hook(state_file: PathBuf) {
         // `force_capture` records the call stack even without RUST_BACKTRACE.
         let backtrace = Backtrace::force_capture();
         tracing::error!("Tessera crashed: {info}\n{backtrace}");
+        // The UI thread may still be running (crash on a worker thread):
+        // make sure nothing hides the taskbar again after the restore.
+        tessera_win::explorer::block_hiding();
         // Destructors don't run on this path, so release the bar's reserved
         // screen space explicitly.
         tessera_win::appbar::release_all_in_process();
@@ -44,6 +47,8 @@ pub fn install_panic_hook(state_file: PathBuf) {
 pub fn install_console_handler(state_file: PathBuf) -> anyhow::Result<()> {
     tessera_win::console::on_close(move || {
         tracing::info!("console closed or Ctrl+C pressed; restoring the taskbar");
+        // This runs on its own thread while the UI thread keeps going.
+        tessera_win::explorer::block_hiding();
         tessera_win::appbar::release_all_in_process();
         if let Err(error) = takeover::restore(&takeover::ExplorerTaskbar, &state_file) {
             tracing::error!("restoring the taskbar failed: {error:#}");

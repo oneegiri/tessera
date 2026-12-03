@@ -7,12 +7,14 @@
 //! imaginary windows.
 
 use tessera_model::app_key::AppKey;
+use tessera_model::click::{ClickAction, click_action};
 use tessera_model::tasks::TaskList;
 use tessera_model::window_filter::{self, WindowFacts};
 use tessera_win::shellhook::ShellEvent;
 use tessera_win::top_windows::{self, AppIdentity, WindowHandle};
+use tessera_win::window_actions::{self, Activation};
 
-/// The window reads the tracker needs.
+/// The window reads and actions the tracker needs.
 pub trait WindowSystem {
     /// All top-level windows.
     fn windows(&self) -> Vec<WindowHandle>;
@@ -24,6 +26,10 @@ pub trait WindowSystem {
     fn app(&self, window: WindowHandle) -> AppIdentity;
     /// The window in the foreground, if any.
     fn foreground(&self) -> Option<WindowHandle>;
+    /// Restores the window if minimized and brings it to the foreground.
+    fn activate(&self, window: WindowHandle) -> Activation;
+    /// Minimizes the window.
+    fn minimize(&self, window: WindowHandle);
 }
 
 /// The real windows, read through `tessera-win`.
@@ -49,6 +55,14 @@ impl WindowSystem for LiveWindows {
 
     fn foreground(&self) -> Option<WindowHandle> {
         top_windows::foreground_window()
+    }
+
+    fn activate(&self, window: WindowHandle) -> Activation {
+        window_actions::activate(window)
+    }
+
+    fn minimize(&self, window: WindowHandle) {
+        window_actions::minimize(window);
     }
 }
 
@@ -95,13 +109,36 @@ impl<S: WindowSystem> Tracker<S> {
         }
     }
 
+    /// Carries out a click on button `index` (see `tessera_model::click` for
+    /// the rules) and returns what was done; `None` if there is no such
+    /// button any more.
+    pub fn click(&self, index: usize) -> Option<ClickAction> {
+        let group = self.tasks.groups().get(index)?;
+        let action = click_action(group, self.tasks.foreground())?;
+        match action {
+            ClickAction::Activate(key) => {
+                let activation = self.system.activate(WindowHandle::from_key(key));
+                tracing::info!(button = index, ?activation, "activated a window");
+                if activation == Activation::Refused {
+                    tracing::warn!(button = index, "Windows refused to activate the window");
+                }
+            }
+            ClickAction::Minimize(key) => {
+                self.system.minimize(WindowHandle::from_key(key));
+                tracing::info!(button = index, "minimized a window");
+            }
+        }
+        Some(action)
+    }
+
     /// Re-reads one window and adds, updates or removes its button.
     fn refresh(&mut self, window: WindowHandle) -> bool {
         let key = window.key();
-        let shows = self
-            .system
-            .facts(window)
-            .is_some_and(|facts| window_filter::shows_on_taskbar(&facts));
+        let facts = self.system.facts(window);
+        if facts.is_some_and(|facts| facts.visible && facts.system_surface) {
+            tracing::debug!(window = key.0, "skipped one of Windows' own surfaces");
+        }
+        let shows = facts.is_some_and(|facts| window_filter::shows_on_taskbar(&facts));
         if !shows {
             return self.tasks.remove(key);
         }
@@ -178,6 +215,15 @@ mod tests {
     struct FakeState {
         windows: BTreeMap<u64, FakeWindow>,
         foreground: Option<u64>,
+        /// Window actions requested, in order.
+        actions: Vec<Action>,
+    }
+
+    /// A window action the tracker asked for.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Action {
+        Activate(u64),
+        Minimize(u64),
     }
 
     /// A normal main window.
@@ -188,6 +234,7 @@ mod tests {
         app_window: false,
         has_visible_owner: false,
         has_title: true,
+        system_surface: false,
     };
 
     fn handle(key: u64) -> WindowHandle {
@@ -256,6 +303,27 @@ mod tests {
         fn foreground(&self) -> Option<WindowHandle> {
             self.0.borrow().foreground.map(handle)
         }
+
+        fn activate(&self, window: WindowHandle) -> Activation {
+            self.0
+                .borrow_mut()
+                .actions
+                .push(Action::Activate(window.key().0));
+            Activation::Direct
+        }
+
+        fn minimize(&self, window: WindowHandle) {
+            self.0
+                .borrow_mut()
+                .actions
+                .push(Action::Minimize(window.key().0));
+        }
+    }
+
+    impl FakeWindows {
+        fn actions(&self) -> Vec<Action> {
+            self.0.borrow().actions.clone()
+        }
     }
 
     fn button_apps(tracker: &Tracker<FakeWindows>) -> Vec<String> {
@@ -277,6 +345,31 @@ mod tests {
         let tracker = Tracker::new(fake);
         assert_eq!(button_apps(&tracker), ["notepad.exe", "paint.exe"]);
         assert_eq!(tracker.tasks().active_group(), Some(1));
+    }
+
+    #[test]
+    fn opening_start_or_search_adds_no_button() {
+        let fake = FakeWindows::default();
+        fake.open(1, "a.exe", "A");
+        let mut tracker = Tracker::new(fake.clone());
+        let start_menu = WindowFacts {
+            system_surface: true,
+            ..NORMAL
+        };
+        fake.put(
+            2,
+            start_menu,
+            "Start",
+            AppIdentity {
+                key: AppKey::new(
+                    Some("Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy!FullTrustApp"),
+                    "",
+                ),
+                provisional: false,
+            },
+        );
+        assert!(!tracker.handle(ShellEvent::Changed(handle(2))));
+        assert_eq!(button_apps(&tracker), ["a.exe"]);
     }
 
     #[test]
@@ -410,6 +503,47 @@ mod tests {
         assert_eq!(tracker.tasks().active_group(), Some(1));
         assert!(tracker.handle(ShellEvent::Activated(None)));
         assert_eq!(tracker.tasks().active_group(), None);
+    }
+
+    #[test]
+    fn clicking_an_inactive_app_activates_its_window() {
+        let fake = FakeWindows::default();
+        fake.open(1, "a.exe", "A");
+        fake.open(2, "b.exe", "B");
+        fake.focus(Some(2));
+        let tracker = Tracker::new(fake.clone());
+        assert_eq!(tracker.click(0), Some(ClickAction::Activate(WindowKey(1))));
+        assert_eq!(fake.actions(), [Action::Activate(1)]);
+    }
+
+    #[test]
+    fn clicking_the_active_single_window_minimizes_it() {
+        let fake = FakeWindows::default();
+        fake.open(1, "a.exe", "A");
+        fake.focus(Some(1));
+        let tracker = Tracker::new(fake.clone());
+        assert_eq!(tracker.click(0), Some(ClickAction::Minimize(WindowKey(1))));
+        assert_eq!(fake.actions(), [Action::Minimize(1)]);
+    }
+
+    #[test]
+    fn clicking_the_active_group_brings_up_its_next_window() {
+        let fake = FakeWindows::default();
+        fake.open(1, "a.exe", "A one");
+        fake.open(2, "a.exe", "A two");
+        fake.focus(Some(1));
+        let tracker = Tracker::new(fake.clone());
+        tracker.click(0);
+        assert_eq!(fake.actions(), [Action::Activate(2)]);
+    }
+
+    #[test]
+    fn clicking_a_button_that_no_longer_exists_does_nothing() {
+        let fake = FakeWindows::default();
+        fake.open(1, "a.exe", "A");
+        let tracker = Tracker::new(fake.clone());
+        assert_eq!(tracker.click(5), None);
+        assert!(fake.actions().is_empty());
     }
 
     #[test]

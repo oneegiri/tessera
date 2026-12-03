@@ -78,6 +78,12 @@ impl DataDirs {
         self.config.join(crate::state::STATE_FILE_NAME)
     }
 
+    /// Path of `pins.toml`, the apps pinned to the taskbar.
+    #[must_use]
+    pub fn pins_file(&self) -> PathBuf {
+        self.config.join(crate::pins::PINS_FILE_NAME)
+    }
+
     /// Folder for disposable cached data (icons, app index). Safe to delete.
     #[must_use]
     pub fn cache_dir(&self) -> PathBuf {

@@ -5,6 +5,9 @@
 //! later run (including `tessera.exe --restore-explorer` after a crash) can
 //! put them back exactly.
 //!
+//! While Tessera runs, Explorer may show its taskbar again on its own (see
+//! [`HiddenTaskbar`]); it is hidden again each time.
+//!
 //! The rules live here; the actual Windows calls sit behind the [`Taskbar`]
 //! trait so tests can check the rules with a fake taskbar instead of hiding
 //! the real one.
@@ -25,6 +28,11 @@ pub trait Taskbar {
     fn hide(&self) -> usize;
     /// Shows the taskbars on all monitors; returns how many were found.
     fn show(&self) -> usize;
+    /// What [`Taskbar::watch`] returns; dropping it stops the watch.
+    type Watch;
+    /// Starts reporting Explorer showing its taskbar again (delivered to the
+    /// message loop); `None` if that isn't possible.
+    fn watch(&self) -> Option<Self::Watch>;
 }
 
 /// The real Explorer taskbar.
@@ -44,6 +52,10 @@ impl Taskbar for ExplorerTaskbar {
     fn show(&self) -> usize {
         explorer::show_taskbars()
     }
+    type Watch = explorer::TaskbarWatch;
+    fn watch(&self) -> Option<explorer::TaskbarWatch> {
+        explorer::TaskbarWatch::start()
+    }
 }
 
 /// Lets a borrowed taskbar be used wherever an owned one is expected.
@@ -60,9 +72,18 @@ impl<T: Taskbar + ?Sized> Taskbar for &T {
     fn show(&self) -> usize {
         (**self).show()
     }
+    type Watch = T::Watch;
+    fn watch(&self) -> Option<T::Watch> {
+        (**self).watch()
+    }
 }
 
 /// Explorer's taskbar, hidden by Tessera.
+///
+/// While hidden, Explorer showing its taskbar again (auto-hide sliding it in
+/// at the screen edge, the Win key…) is reported to the message loop, which
+/// calls [`HiddenTaskbar::hide_again`]. The watch stops before the taskbar is
+/// restored, so it never fights the restore.
 ///
 /// Restores the taskbar when dropped, so an early return or error can never
 /// leave the user without a taskbar. Prefer calling [`HiddenTaskbar::restore`]
@@ -74,6 +95,9 @@ pub struct HiddenTaskbar<T: Taskbar> {
     state_file: PathBuf,
     /// Set once restored, so `Drop` doesn't restore twice.
     restored: bool,
+    /// Reports Explorer re-showing its taskbar; `None` when nothing was
+    /// hidden or watching isn't possible.
+    watch: Option<T::Watch>,
 }
 
 impl<T: Taskbar> HiddenTaskbar<T> {
@@ -87,10 +111,11 @@ impl<T: Taskbar> HiddenTaskbar<T> {
     /// Fails without hiding anything if `state.toml` can't be read or written.
     pub fn hide(taskbar: T, state_file: &Path) -> anyhow::Result<Self> {
         let mut state = ShellState::load(state_file).context("cannot read the saved state")?;
-        let guard = Self {
+        let mut guard = Self {
             taskbar,
             state_file: state_file.to_path_buf(),
             restored: false,
+            watch: None,
         };
 
         let original = match (state.explorer, guard.taskbar.state()) {
@@ -125,7 +150,20 @@ impl<T: Taskbar> HiddenTaskbar<T> {
         });
         let hidden = guard.taskbar.hide();
         tracing::info!(hidden, "hid Explorer's taskbars");
+        guard.watch = guard.taskbar.watch();
+        if guard.watch.is_none() {
+            tracing::warn!("cannot watch Explorer's taskbar; it may reappear at the screen edge");
+        }
         Ok(guard)
+    }
+
+    /// Hides the taskbars again after Explorer showed them. Does nothing if
+    /// nothing was hidden in the first place.
+    pub fn hide_again(&self) {
+        if self.watch.is_some() {
+            let hidden = self.taskbar.hide();
+            tracing::debug!(hidden, "Explorer showed its taskbar; hid it again");
+        }
     }
 
     /// Gives the taskbar back to Explorer, reporting any error.
@@ -135,15 +173,20 @@ impl<T: Taskbar> HiddenTaskbar<T> {
     /// See [`restore`].
     pub fn restore(mut self) -> anyhow::Result<()> {
         self.restored = true;
+        self.watch = None;
         restore(&self.taskbar, &self.state_file)
     }
 }
 
 impl<T: Taskbar> Drop for HiddenTaskbar<T> {
     fn drop(&mut self) {
-        if !self.restored
-            && let Err(error) = restore(&self.taskbar, &self.state_file)
-        {
+        if self.restored {
+            return;
+        }
+        // Stop watching first, or the watch would hide the taskbar again
+        // right after it is shown.
+        self.watch = None;
+        if let Err(error) = restore(&self.taskbar, &self.state_file) {
             tracing::error!("restoring the taskbar failed: {error:#}");
         }
     }
@@ -197,7 +240,8 @@ pub fn restore(taskbar: &impl Taskbar, state_file: &Path) -> anyhow::Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
 
     /// One thing the code asked the fake taskbar to do.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,22 +254,38 @@ mod tests {
         },
         Hide,
         Show,
+        /// Started watching for Explorer showing its taskbar again.
+        Watch,
+        /// The watch was dropped.
+        Unwatch,
     }
 
     /// A pretend Explorer taskbar that records every call.
     struct FakeTaskbar {
         /// Current settings; `None` simulates Explorer not running.
         current: RefCell<Option<TaskbarState>>,
-        calls: RefCell<Vec<Call>>,
+        calls: Rc<RefCell<Vec<Call>>>,
         state_file: PathBuf,
+        /// Whether starting a watch succeeds.
+        watch_works: Cell<bool>,
+    }
+
+    /// The fake's watch: records when it is dropped.
+    struct FakeWatch(Rc<RefCell<Vec<Call>>>);
+
+    impl Drop for FakeWatch {
+        fn drop(&mut self) {
+            self.0.borrow_mut().push(Call::Unwatch);
+        }
     }
 
     impl FakeTaskbar {
         fn new(state_file: &Path, current: Option<TaskbarState>) -> Self {
             Self {
                 current: RefCell::new(current),
-                calls: RefCell::default(),
+                calls: Rc::default(),
                 state_file: state_file.to_path_buf(),
+                watch_works: Cell::new(true),
             }
         }
         fn calls(&self) -> Vec<Call> {
@@ -258,6 +318,14 @@ mod tests {
         fn show(&self) -> usize {
             self.calls.borrow_mut().push(Call::Show);
             1
+        }
+        type Watch = FakeWatch;
+        fn watch(&self) -> Option<FakeWatch> {
+            if !self.watch_works.get() {
+                return None;
+            }
+            self.calls.borrow_mut().push(Call::Watch);
+            Some(FakeWatch(Rc::clone(&self.calls)))
         }
     }
 
@@ -300,6 +368,7 @@ mod tests {
                     file_had_saved_settings: true,
                 },
                 Call::Hide,
+                Call::Watch,
             ]
         );
         assert_eq!(
@@ -388,6 +457,75 @@ mod tests {
 
         assert!(restore(&taskbar, &path).is_err());
         assert_eq!(taskbar.calls(), [Call::Show]);
+    }
+
+    #[test]
+    fn taskbar_shown_by_explorer_is_hidden_again() {
+        let path = state_file("hide-again");
+        let taskbar = FakeTaskbar::new(&path, Some(VISIBLE));
+        let hidden = HiddenTaskbar::hide(&taskbar, &path).unwrap();
+
+        hidden.hide_again();
+        assert_eq!(taskbar.calls().last(), Some(&Call::Hide));
+        hidden.restore().unwrap();
+    }
+
+    #[test]
+    fn restore_stops_watching_before_showing_the_taskbar() {
+        let path = state_file("unwatch-restore");
+        let taskbar = FakeTaskbar::new(&path, Some(VISIBLE));
+        HiddenTaskbar::hide(&taskbar, &path)
+            .unwrap()
+            .restore()
+            .unwrap();
+
+        let calls = taskbar.calls();
+        let unwatch = calls.iter().position(|c| *c == Call::Unwatch).unwrap();
+        let show = calls.iter().position(|c| *c == Call::Show).unwrap();
+        assert!(
+            unwatch < show,
+            "watch still running while showing: {calls:?}"
+        );
+        assert_eq!(calls.iter().filter(|c| **c == Call::Unwatch).count(), 1);
+    }
+
+    #[test]
+    fn dropping_the_guard_stops_watching_before_showing_the_taskbar() {
+        let path = state_file("unwatch-drop");
+        let taskbar = FakeTaskbar::new(&path, Some(VISIBLE));
+        drop(HiddenTaskbar::hide(&taskbar, &path).unwrap());
+
+        let calls = taskbar.calls();
+        let unwatch = calls.iter().position(|c| *c == Call::Unwatch).unwrap();
+        let show = calls.iter().position(|c| *c == Call::Show).unwrap();
+        assert!(
+            unwatch < show,
+            "watch still running while showing: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn nothing_is_watched_or_hidden_again_when_explorer_is_not_running() {
+        let path = state_file("no-explorer-watch");
+        let taskbar = FakeTaskbar::new(&path, None);
+        let hidden = HiddenTaskbar::hide(&taskbar, &path).unwrap();
+
+        hidden.hide_again();
+        assert!(!taskbar.calls().contains(&Call::Watch));
+        assert!(!taskbar.calls().contains(&Call::Hide));
+        hidden.restore().unwrap();
+    }
+
+    #[test]
+    fn taskbar_stays_hidden_when_watching_is_unavailable() {
+        let path = state_file("no-watch");
+        let taskbar = FakeTaskbar::new(&path, Some(VISIBLE));
+        taskbar.watch_works.set(false);
+        let hidden = HiddenTaskbar::hide(&taskbar, &path).unwrap();
+
+        assert_eq!(taskbar.calls().last(), Some(&Call::Hide));
+        hidden.restore().unwrap();
+        assert_eq!(taskbar.state(), Some(VISIBLE));
     }
 
     #[test]

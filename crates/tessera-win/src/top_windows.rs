@@ -33,14 +33,20 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetWindow,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
-    IsWindowVisible, WS_CHILD, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    EnumWindows, FindWindowExW, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW,
+    GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsWindow, IsWindowVisible, WS_CHILD, WS_EX_APPWINDOW,
+    WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PWSTR, w};
 
 /// Executable that hosts the frames of Store (UWP) apps.
 const FRAME_HOST_EXE: &str = "ApplicationFrameHost.exe";
+
+/// Window class of the content part of Store-style apps. Inside a Store
+/// app's frame it is a child window; standing alone at the top level it is
+/// one of Windows' own surfaces (Start, Search, notification center…).
+const CORE_WINDOW_CLASS: &str = "Windows.UI.Core.CoreWindow";
 
 /// Longest process path Windows supports, in UTF-16 units.
 const MAX_PATH_UNITS: usize = 32_768;
@@ -149,7 +155,22 @@ pub fn facts(window: WindowHandle) -> Option<WindowFacts> {
         has_visible_owner,
         // SAFETY: plain query; doesn't message other processes' windows.
         has_title: unsafe { GetWindowTextLengthW(hwnd) } > 0,
+        // Facts are only read for top-level windows (children were rejected
+        // above), so a CoreWindow here stands alone rather than inside a
+        // Store app's frame.
+        system_surface: class_name(hwnd) == CORE_WINDOW_CLASS,
     })
+}
+
+/// The window's class name, or an empty string if it can't be read.
+fn class_name(hwnd: HWND) -> String {
+    // Window class names are at most 256 characters.
+    let mut buffer = [0u16; 257];
+    // SAFETY: the buffer is a live local and its length is passed with the
+    // slice; the call returns how many characters it wrote (0 on failure).
+    let length = unsafe { GetClassNameW(hwnd, &mut buffer) };
+    let length = usize::try_from(length).unwrap_or(0);
+    String::from_utf16_lossy(buffer.get(..length).unwrap_or_default())
 }
 
 /// Whether the compositor hides the window (other virtual desktop,
@@ -275,6 +296,7 @@ fn core_window_process(frame: HWND, frame_pid: u32) -> Option<u32> {
             FindWindowExW(
                 Some(frame),
                 previous,
+                // Same text as CORE_WINDOW_CLASS; `w!` needs a literal.
                 w!("Windows.UI.Core.CoreWindow"),
                 None,
             )

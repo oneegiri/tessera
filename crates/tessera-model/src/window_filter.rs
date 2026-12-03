@@ -6,6 +6,8 @@
 //!
 //! - the window must be visible and not cloaked (cloaked windows are on
 //!   another virtual desktop, or are suspended Store apps);
+//! - it must not be one of Windows' own surfaces (Start, Search…), which
+//!   are stand-alone `Windows.UI.Core.CoreWindow` windows;
 //! - a window marked as an "app window" (`WS_EX_APPWINDOW`) always qualifies;
 //! - otherwise it must not be a tool window (`WS_EX_TOOLWINDOW`, used for
 //!   palettes and floating toolbars), must not be owned by a visible window
@@ -31,6 +33,11 @@ pub struct WindowFacts {
     pub has_visible_owner: bool,
     /// The window title is not empty.
     pub has_title: bool,
+    /// The window is a stand-alone `Windows.UI.Core.CoreWindow`: one of
+    /// Windows' own surfaces (Start, Search, notification center, Quick
+    /// Settings, emoji panel, lock screen). Store apps' windows are frames
+    /// that contain a CoreWindow, so they are not affected.
+    pub system_surface: bool,
 }
 
 /// Decides whether a window with these facts gets a taskbar button.
@@ -47,6 +54,7 @@ pub struct WindowFacts {
 pub fn shows_on_taskbar(facts: &WindowFacts) -> bool {
     facts.visible
         && !facts.cloaked
+        && !facts.system_surface
         && (facts.app_window || (!facts.tool_window && !facts.has_visible_owner && facts.has_title))
 }
 
@@ -62,7 +70,27 @@ mod tests {
         app_window: false,
         has_visible_owner: false,
         has_title: true,
+        system_surface: false,
     };
+
+    #[test]
+    fn windows_own_surfaces_get_no_button() {
+        let start_menu = WindowFacts {
+            system_surface: true,
+            ..MAIN_WINDOW
+        };
+        assert!(!shows_on_taskbar(&start_menu));
+    }
+
+    #[test]
+    fn app_window_flag_does_not_show_windows_own_surfaces() {
+        let search = WindowFacts {
+            system_surface: true,
+            app_window: true,
+            ..MAIN_WINDOW
+        };
+        assert!(!shows_on_taskbar(&search));
+    }
 
     #[test]
     fn ordinary_main_window_gets_a_button() {

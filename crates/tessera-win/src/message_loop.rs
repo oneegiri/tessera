@@ -186,6 +186,9 @@ pub enum LoopEvent {
     Shell(ShellEvent),
     /// A worker thread called [`LoopWaker::wake`]: it has results ready.
     Wake,
+    /// Explorer made one of its taskbars visible again (requires an active
+    /// [`crate::explorer::TaskbarWatch`]).
+    ExplorerTaskbarShown,
 }
 
 /// Lets another thread wake this thread's message loop, which then delivers
@@ -242,6 +245,31 @@ pub enum WindowEvent {
     /// A fullscreen app (game, video, presentation) started (`true`) or the
     /// last one ended (`false`) on this window's monitor.
     FullscreenApp(bool),
+    /// The mouse moved over, left, or pressed/released its left button on
+    /// the window.
+    Pointer(PointerEvent),
+}
+
+/// A position inside a window, in pixels from its top-left corner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Point {
+    /// Pixels from the left edge.
+    pub x: i32,
+    /// Pixels from the top edge.
+    pub y: i32,
+}
+
+/// What the mouse did over one of Tessera's windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointerEvent {
+    /// The pointer moved to this position.
+    Move(Point),
+    /// The pointer left the window.
+    Leave,
+    /// The left button went down here.
+    Press(Point),
+    /// The left button came up here.
+    Release(Point),
 }
 
 thread_local! {

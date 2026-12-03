@@ -10,6 +10,7 @@
 //! each behind a build check and a config flag, with a documented fallback.
 
 pub mod appbar;
+pub mod apps;
 pub mod com;
 pub mod console;
 pub mod dialog;
@@ -23,3 +24,4 @@ pub mod shellhook;
 pub mod top_windows;
 pub mod version;
 pub mod window;
+pub mod window_actions;

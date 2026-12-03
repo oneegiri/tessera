@@ -21,8 +21,8 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
     D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_NONE,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
-    D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1,
-    ID2D1Image,
+    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Bitmap1,
+    ID2D1DeviceContext, ID2D1Factory1, ID2D1Image,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
@@ -466,9 +466,21 @@ impl Canvas<'_> {
         }
     }
 
-    /// Draws `bitmap` stretched to fill `rect`, with high-quality filtering.
+    /// Draws `bitmap` stretched to fill `rect`.
+    ///
+    /// When `rect` sits on whole pixels and matches the bitmap's size, the
+    /// pixels are copied exactly; otherwise they are resampled with
+    /// high-quality filtering. Filtering an image that doesn't need scaling
+    /// would only soften it.
     pub fn draw_bitmap(&mut self, bitmap: &GpuBitmap, rect: RectF) {
         let destination = self.to_d2d(rect);
+        // SAFETY: reads the size of a live bitmap; no side effects.
+        let size = unsafe { bitmap.0.GetPixelSize() };
+        let interpolation = if copies_exactly(&destination, size.width, size.height) {
+            D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+        } else {
+            D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC
+        };
         // SAFETY: called between BeginDraw and EndDraw; `bitmap` belongs to
         // this device and `destination` outlives the call.
         unsafe {
@@ -476,7 +488,7 @@ impl Canvas<'_> {
                 &bitmap.0,
                 Some(&raw const destination),
                 1.0,
-                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                interpolation,
                 None,
                 None,
             );
@@ -551,6 +563,21 @@ impl Canvas<'_> {
     }
 }
 
+/// Whether drawing a `width` × `height` bitmap into `destination` is a plain
+/// pixel copy: the rectangle starts on whole pixels and has the same size.
+fn copies_exactly(destination: &D2D_RECT_F, width: u32, height: u32) -> bool {
+    let whole = |value: f32| (value - value.round()).abs() < 0.001;
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "bitmap sizes are far below 2^24"
+    )]
+    let (width, height) = (width as f32, height as f32);
+    whole(destination.left)
+        && whole(destination.top)
+        && ((destination.right - destination.left) - width).abs() < 0.001
+        && ((destination.bottom - destination.top) - height).abs() < 0.001
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -569,6 +596,19 @@ mod tests {
         assert!(!is_device_lost_code(e_invalidarg));
         assert!(!is_device_lost_code(e_outofmemory));
         assert!(!is_device_lost_code(0));
+    }
+
+    #[test]
+    fn same_size_on_whole_pixels_is_an_exact_copy() {
+        let rect = |left: f32, top: f32, size: f32| D2D_RECT_F {
+            left,
+            top,
+            right: left + size,
+            bottom: top + size,
+        };
+        assert!(copies_exactly(&rect(15.0, 18.0, 36.0), 36, 36));
+        assert!(!copies_exactly(&rect(15.5, 18.0, 36.0), 36, 36)); // half pixel
+        assert!(!copies_exactly(&rect(15.0, 18.0, 30.0), 36, 36)); // scaled
     }
 
     #[test]

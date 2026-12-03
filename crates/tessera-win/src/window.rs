@@ -16,22 +16,28 @@ use std::sync::OnceLock;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, IDC_ARROW, LoadCursorW,
     MA_NOACTIVATE, RegisterClassExW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetWindowPos, ShowWindow,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_MOUSEACTIVATE, WM_QUERYENDSESSION,
-    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_QUERYENDSESSION, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::appbar::{self, APPBAR_CALLBACK_MESSAGE};
-use crate::message_loop::{LoopEvent, WindowEvent, WindowId, post_event};
+use crate::message_loop::{LoopEvent, Point, PointerEvent, WindowEvent, WindowId, post_event};
 use crate::monitor::PixelRect;
 use crate::shellhook;
 
 /// Window class shared by all shell surfaces.
 pub(crate) const CLASS_NAME: PCWSTR = w!("TesseraSurface");
+
+/// Sent after `TrackMouseEvent(TME_LEAVE)` when the pointer leaves the window.
+/// The `windows` crate only exports it with the `Win32_UI_Controls` feature,
+/// which Tessera doesn't otherwise need.
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
 /// Class registration result, cached so the class is registered once per process.
 static CLASS: OnceLock<Result<(), WindowError>> = OnceLock::new();
@@ -264,6 +270,33 @@ unsafe extern "system" fn window_proc(
             }
             LRESULT(0)
         }
+        WM_MOUSEMOVE => {
+            // Ask for WM_MOUSELEAVE once the pointer leaves. A request lasts
+            // until that message, so repeating it on every move is harmless.
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: u32::try_from(size_of::<TRACKMOUSEEVENT>()).unwrap_or(u32::MAX),
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            // SAFETY: `track` is a fully initialised local for a window this
+            // procedure serves. Failure only means no leave notification.
+            let _ = unsafe { TrackMouseEvent(&raw mut track) };
+            post_pointer(window, PointerEvent::Move(point_from(lparam)));
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            post_pointer(window, PointerEvent::Leave);
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            post_pointer(window, PointerEvent::Press(point_from(lparam)));
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            post_pointer(window, PointerEvent::Release(point_from(lparam)));
+            LRESULT(0)
+        }
         // Clicking a shell surface must not take focus from the user's app.
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         // Never block logoff or shutdown.
@@ -281,6 +314,29 @@ unsafe extern "system" fn window_proc(
     }
 }
 
+/// Queues a pointer event for `window`.
+fn post_pointer(window: WindowId, event: PointerEvent) {
+    post_event(LoopEvent::Window {
+        window,
+        event: WindowEvent::Pointer(event),
+    });
+}
+
+/// Reads the client-area position packed into a mouse message's `lParam`:
+/// signed 16-bit x in the low word, y in the high word (negative values occur
+/// on multi-monitor setups).
+fn point_from(lparam: LPARAM) -> Point {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "each coordinate is exactly 16 bits"
+    )]
+    let word = |shift: u32| i32::from((lparam.0 >> shift) as u16 as i16);
+    Point {
+        x: word(0),
+        y: word(16),
+    }
+}
+
 /// Converts a pixel size to the `i32` Win32 expects, saturating.
 fn to_i32(value: u32) -> i32 {
     i32::try_from(value).unwrap_or(i32::MAX)
@@ -294,6 +350,13 @@ mod tests {
     fn oversized_dimensions_saturate_instead_of_wrapping() {
         assert_eq!(to_i32(1920), 1920);
         assert_eq!(to_i32(u32::MAX), i32::MAX);
+    }
+
+    #[test]
+    fn mouse_positions_are_unpacked_with_their_sign() {
+        assert_eq!(point_from(LPARAM(0x0030_0014)), Point { x: 20, y: 48 });
+        // x = -2 (0xFFFE), y = 5.
+        assert_eq!(point_from(LPARAM(0x0005_FFFE)), Point { x: -2, y: 5 });
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! lean process: no third-party code ever runs inside it.
 //!
 //! Command line:
-//! - no arguments: run the shell. Shows the placeholder bar first, then hides
+//! - no arguments: run the shell. Shows Tessera's taskbar first, then hides
 //!   Explorer's taskbar (never the other way round), and runs until the
 //!   emergency hotkey, console close, session end or a crash.
 //! - `--safe-mode`: run with the default skin and no optional features
@@ -29,7 +29,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod crash;
-mod placeholder;
 mod takeover;
 mod taskbar;
 
@@ -38,8 +37,10 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
-use taskbar::RunningApps;
+use taskbar::TaskbarApps;
+use taskbar::bar::TaskbarWindow;
 use taskbar::icons::IconWorker;
+use taskbar::launcher::Launcher;
 use taskbar::tracker::{LiveWindows, WindowSystem};
 use tessera_config::logging::{self, Process};
 use tessera_config::paths::DataDirs;
@@ -150,19 +151,19 @@ fn run() -> anyhow::Result<()> {
     };
 
     match options.command {
-        Command::Run => run_shell(&state_file, started, None)?,
+        Command::Run => run_shell(&dirs, started, None)?,
         Command::RestoreExplorer => {
             takeover::restore(&takeover::ExplorerTaskbar, &state_file)
                 .context("cannot restore the taskbar")?;
         }
         Command::DebugHideTest => run_hide_test(&state_file)?,
-        Command::DebugCrash => run_shell(&state_file, started, Some(CRASH_TEST_DELAY))?,
+        Command::DebugCrash => run_shell(&dirs, started, Some(CRASH_TEST_DELAY))?,
     }
     tracing::info!("Tessera shell exiting");
     Ok(())
 }
 
-/// Runs the shell: placeholder bar first, then Explorer's taskbar hidden,
+/// Runs the shell: Tessera's taskbar first, then Explorer's taskbar hidden,
 /// until the emergency hotkey is pressed. With `crash_after`, crashes on
 /// purpose once that time has passed (`--debug-crash`).
 ///
@@ -172,16 +173,20 @@ fn run() -> anyhow::Result<()> {
 /// or the taskbar can't be hidden or restored. The taskbar is restored on
 /// every path, including errors.
 fn run_shell(
-    state_file: &Path,
+    dirs: &DataDirs,
     started: Instant,
     crash_after: Option<Duration>,
 ) -> anyhow::Result<()> {
+    let state_file = dirs.state_file();
+    let state_file = state_file.as_path();
     // COM is needed for app identities; without it they fall back to
     // program paths, which is worse grouping but no reason to stop.
     let _com = ComApartment::single_threaded()
         .inspect_err(|error| tracing::warn!("COM unavailable: {error:#}"))
         .ok();
-    let mut bar = placeholder::PlaceholderBar::show().context("cannot show Tessera's bar")?;
+    // A small file, read once before the first frame so pins appear with it.
+    let pins = taskbar::pins::load(&dirs.pins_file());
+    let mut bar = TaskbarWindow::show().context("cannot show Tessera's bar")?;
     tracing::info!(
         elapsed_ms = started.elapsed().as_millis(),
         "first frame shown (budget: 300 ms)"
@@ -215,20 +220,28 @@ fn run_shell(
     let icon_worker = IconWorker::start(LoopWaker::current())
         .inspect_err(|error| tracing::warn!("app icons unavailable: {error:#}"))
         .ok();
-    let mut apps = RunningApps::new(LiveWindows, bar.icon_size_px(), icon_worker);
-    show_icons(&mut bar, &apps);
+    // Without the launcher thread, pins without windows can't be started.
+    let launcher = Launcher::start()
+        .inspect_err(|error| tracing::warn!("starting pinned apps unavailable: {error:#}"))
+        .ok();
+    let mut apps = TaskbarApps::new(LiveWindows, pins, bar.icon_size_px(), icon_worker, launcher);
+    show_buttons(&mut bar, &apps);
 
     message_loop::run(|event| match event {
         LoopEvent::Shell(shell_event) => {
             if apps.handle_shell(shell_event) {
-                show_icons(&mut bar, &apps);
+                show_buttons(&mut bar, &apps);
             }
             Flow::Continue
         }
         LoopEvent::Wake => {
             if apps.collect_icons() {
-                show_icons(&mut bar, &apps);
+                show_buttons(&mut bar, &apps);
             }
+            Flow::Continue
+        }
+        LoopEvent::ExplorerTaskbarShown => {
+            hidden.hide_again();
             Flow::Continue
         }
         LoopEvent::HotKey(EMERGENCY_HOTKEY_ID) => {
@@ -255,12 +268,19 @@ fn run_shell(
                     }
                     // New scaling: icons are fetched again at the new size.
                     if apps.set_icon_size(bar.icon_size_px()) {
-                        show_icons(&mut bar, &apps);
+                        show_buttons(&mut bar, &apps);
                     }
                 }
                 // Hiding the bar for fullscreen apps comes with the real taskbar.
                 WindowEvent::FullscreenApp(active) => {
                     tracing::info!(active, "fullscreen app state changed");
+                }
+                WindowEvent::Pointer(pointer) => {
+                    // The bar's look follows from the window events that the
+                    // action triggers (activation, minimize), not from the click.
+                    if let Some(button) = bar.handle_pointer(pointer) {
+                        apps.click(button);
+                    }
                 }
             }
             Flow::Continue
@@ -273,11 +293,11 @@ fn run_shell(
     hidden.restore().context("cannot restore the taskbar")
 }
 
-/// Shows the running apps' icons on the bar. A drawing failure is logged;
-/// the bar keeps its previous frame.
-fn show_icons<S: WindowSystem>(bar: &mut placeholder::PlaceholderBar, apps: &RunningApps<S>) {
-    if let Err(error) = bar.set_icons(apps.icon_row()) {
-        tracing::error!("drawing the app icons failed: {error:#}");
+/// Shows the pinned and running apps' buttons on the bar. A drawing failure
+/// is logged; the bar keeps its previous frame.
+fn show_buttons<S: WindowSystem>(bar: &mut TaskbarWindow, apps: &TaskbarApps<S>) {
+    if let Err(error) = bar.set_buttons(apps.buttons()) {
+        tracing::error!("drawing the taskbar buttons failed: {error:#}");
     }
 }
 
@@ -287,6 +307,9 @@ fn install_session_end_handler(state_file: &Path) {
     let state_file = state_file.to_path_buf();
     let installed = tessera_win::window::on_session_end(move || {
         tracing::info!("session ending; restoring the taskbar");
+        // The loop keeps running after this handler; nothing may hide the
+        // taskbar again.
+        tessera_win::explorer::block_hiding();
         tessera_win::appbar::release_all_in_process();
         if let Err(error) = takeover::restore(&takeover::ExplorerTaskbar, &state_file) {
             tracing::error!("restoring the taskbar at session end failed: {error:#}");
@@ -320,6 +343,10 @@ fn run_hide_test(state_file: &Path) -> anyhow::Result<()> {
             Flow::Exit
         }
         LoopEvent::Timer(id) if id == timer.id() => Flow::Exit,
+        LoopEvent::ExplorerTaskbarShown => {
+            hidden.hide_again();
+            Flow::Continue
+        }
         _ => Flow::Continue,
     })?;
 

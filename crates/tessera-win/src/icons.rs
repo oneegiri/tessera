@@ -21,7 +21,7 @@ use windows::Win32::Graphics::Gdi::{DeleteObject, HBITMAP, HGDIOBJ, HPALETTE};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICImagingFactory,
     IWICPalette, WICBitmapDitherTypeNone, WICBitmapInterpolationModeHighQualityCubic,
-    WICBitmapPaletteTypeCustom, WICBitmapUsePremultipliedAlpha,
+    WICBitmapPaletteTypeCustom, WICBitmapUseAlpha,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Shell::{
@@ -87,8 +87,46 @@ impl IconLoader {
             return Err(IconError::Size(size));
         }
         let identity = top_windows::raw_identity(window);
+        // A provisional identity is the Store frame host itself, whose own
+        // icon is generic; skip straight to the window's icon then.
+        let program = (!identity.provisional).then_some(identity.program.as_str());
+        self.identity_image(identity.aumid.as_deref(), program, size)
+            .or_else(|| self.window_image(window, size))
+            .ok_or(IconError::NotFound)
+    }
+
+    /// The icon of an app known only by its identifiers (a pinned app with
+    /// no open window), `size` × `size` pixels: the AppUserModelID's icon,
+    /// else the program file's icon.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IconError::Size`] for a size of 0 or above 256, and
+    /// [`IconError::NotFound`] if neither identifier yields an icon (e.g.
+    /// the app was uninstalled).
+    pub fn app_icon_by_id(
+        &self,
+        aumid: Option<&str>,
+        program: Option<&str>,
+        size: u32,
+    ) -> Result<Pixels, IconError> {
+        if size == 0 || size > MAX_ICON_PX {
+            return Err(IconError::Size(size));
+        }
+        self.identity_image(aumid, program, size)
+            .ok_or(IconError::NotFound)
+    }
+
+    /// The shell's icon for the AppUserModelID, else for the program file.
+    fn identity_image(
+        &self,
+        aumid: Option<&str>,
+        program: Option<&str>,
+        size: u32,
+    ) -> Option<Pixels> {
+        use crate::apps::present;
         let from_aumid = || {
-            let aumid = identity.aumid.as_deref()?;
+            let aumid = present(aumid)?;
             // SAFETY: a known-folder GUID and a string that outlive the call.
             let item: IShellItemImageFactory = unsafe {
                 SHCreateItemInKnownFolder(
@@ -100,25 +138,14 @@ impl IconLoader {
             .ok()?;
             self.shell_image(&item, size)
         };
-        // A provisional identity is the Store frame host itself, whose own
-        // icon is generic; skip straight to the window's icon then.
         let from_program = || {
-            if identity.program.is_empty() || identity.provisional {
-                return None;
-            }
+            let program = present(program)?;
             // SAFETY: a path string that outlives the call; no bind context.
-            let item: IShellItemImageFactory = unsafe {
-                SHCreateItemFromParsingName(&HSTRING::from(identity.program.as_str()), None)
-            }
-            .ok()?;
+            let item: IShellItemImageFactory =
+                unsafe { SHCreateItemFromParsingName(&HSTRING::from(program), None) }.ok()?;
             self.shell_image(&item, size)
         };
-        let from_window = || self.window_image(window, size);
-
-        from_aumid()
-            .or_else(from_program)
-            .or_else(from_window)
-            .ok_or(IconError::NotFound)
+        from_aumid().or_else(from_program)
     }
 
     /// Asks the shell for an item's icon at the exact size.
@@ -128,13 +155,13 @@ impl IconLoader {
         let bitmap = unsafe { item.GetImage(SIZE { cx: side, cy: side }, SIIGBF_ICONONLY) }.ok()?;
         let bitmap = OwnedBitmap(bitmap);
         // SAFETY: `bitmap.0` is a live 32-bit bitmap owned by the guard; WIC
-        // copies it. Shell icon bitmaps carry premultiplied alpha.
+        // copies it. The shell's icon bitmaps carry straight (not
+        // premultiplied) alpha: reading them as premultiplied leaves colour
+        // values above their alpha, which shows as bright fringes on the
+        // icon's soft edges. `to_pixels` premultiplies them.
         let source = unsafe {
-            self.wic.CreateBitmapFromHBITMAP(
-                bitmap.0,
-                HPALETTE::default(),
-                WICBitmapUsePremultipliedAlpha,
-            )
+            self.wic
+                .CreateBitmapFromHBITMAP(bitmap.0, HPALETTE::default(), WICBitmapUseAlpha)
         }
         .ok()?;
         self.to_pixels(&source.cast().ok()?, size)
@@ -263,6 +290,36 @@ mod tests {
             loader.app_icon(nowhere, 32),
             Err(IconError::NotFound)
         ));
+    }
+
+    #[test]
+    fn unknown_app_has_no_icon_and_bad_sizes_are_rejected() {
+        let _com = ComApartment::multi_threaded().unwrap();
+        let loader = IconLoader::new().unwrap();
+        assert!(matches!(
+            loader.app_icon_by_id(None, Some(r"C:\does\not\exist\nothing.exe"), 32),
+            Err(IconError::NotFound)
+        ));
+        assert!(matches!(
+            loader.app_icon_by_id(None, None, 32),
+            Err(IconError::NotFound)
+        ));
+        assert!(matches!(
+            loader.app_icon_by_id(None, None, 0),
+            Err(IconError::Size(0))
+        ));
+    }
+
+    #[test]
+    #[ignore = "needs Windows' own Character Map; run manually with --ignored"]
+    fn installed_program_has_an_icon_without_any_window() {
+        let _com = ComApartment::multi_threaded().unwrap();
+        let loader = IconLoader::new().unwrap();
+        let icon = loader
+            .app_icon_by_id(None, Some(r"C:\Windows\System32\charmap.exe"), 36)
+            .unwrap();
+        assert_eq!((icon.width(), icon.height()), (36, 36));
+        assert!(icon.bgra().iter().any(|&byte| byte != 0), "icon is blank");
     }
 
     #[test]

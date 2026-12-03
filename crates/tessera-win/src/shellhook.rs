@@ -103,7 +103,7 @@ impl ShellHook {
         ]
         .into_iter()
         .filter_map(|(first, last)| {
-            let hook = WinEventHook::register(first, last);
+            let hook = WinEventHook::register(first, last, 0, win_event_callback);
             if hook.is_none() {
                 tracing::warn!(first, last, "window event registration failed");
             }
@@ -125,23 +125,43 @@ impl Drop for ShellHook {
     }
 }
 
+/// Signature of a WinEvent callback.
+pub(crate) type WinEventCallback = unsafe extern "system" fn(
+    hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    thread: u32,
+    time: u32,
+);
+
 /// One WinEvent registration. Removed on drop.
 #[derive(Debug)]
-struct WinEventHook(HWINEVENTHOOK);
+pub(crate) struct WinEventHook(HWINEVENTHOOK);
 
 impl WinEventHook {
-    /// Registers [`win_event_callback`] for events `first..=last`, or `None`
-    /// if Windows refuses.
-    fn register(first: u32, last: u32) -> Option<Self> {
-        // SAFETY: out-of-context hook (no DLL injected), all processes and
-        // threads, with a callback that lives for the whole program.
+    /// Registers `callback` for events `first..=last` from process `process`
+    /// (0: every process except Tessera's), or `None` if Windows refuses.
+    ///
+    /// The hook is out of context: Windows calls `callback` on this thread
+    /// while its message loop waits, so the thread must run one.
+    pub(crate) fn register(
+        first: u32,
+        last: u32,
+        process: u32,
+        callback: WinEventCallback,
+    ) -> Option<Self> {
+        // SAFETY: out-of-context hook (no DLL injected), all threads of the
+        // chosen process(es), with a plain function that lives for the
+        // whole program.
         let hook = unsafe {
             SetWinEventHook(
                 first,
                 last,
                 None,
-                Some(win_event_callback),
-                0,
+                Some(callback),
+                process,
                 0,
                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
             )
