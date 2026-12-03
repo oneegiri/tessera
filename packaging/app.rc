@@ -1,0 +1,3 @@
+// Resource script shared by every Tessera executable.
+// Resource type 24 is RT_MANIFEST; ID 1 is the manifest Windows reads for an .exe.
+1 24 "app.manifest"

@@ -1,0 +1,7 @@
+# Pins the compiler so every machine and CI build with the same version.
+# Bump deliberately, then fix any new clippy warnings in the same commit.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+targets = ["x86_64-pc-windows-msvc"]
+profile = "minimal"

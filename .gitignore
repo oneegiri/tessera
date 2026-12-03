@@ -1,0 +1,23 @@
+# Rust build output
+/target/
+
+# Editor and OS files
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.swp
+Thumbs.db
+Desktop.ini
+
+# Local Claude Code settings (may contain machine-specific permissions)
+.claude/settings.local.json
+
+# Packaging output and signing material (never commit certificates or keys)
+*.msix
+*.pfx
+*.cer
+*.pvk
+/packaging/installer/Output/
+
+# Logs and diagnostics
+*.log

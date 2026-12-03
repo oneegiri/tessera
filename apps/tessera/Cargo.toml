@@ -1,0 +1,23 @@
+[package]
+name = "tessera"
+description = "Tessera core shell: taskbar, Start menu and notification island"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+crossbeam-channel = "0.5.17"
+tessera-config = { path = "../../crates/tessera-config" }
+tessera-model = { path = "../../crates/tessera-model" }
+tessera-ui = { path = "../../crates/tessera-ui" }
+tessera-win = { path = "../../crates/tessera-win" }
+tracing = "0.1.44"
+
+[build-dependencies]
+embed-resource = "3.0.12"

@@ -1,0 +1,16 @@
+[package]
+name = "tessera-ui"
+description = "Retained-mode UI toolkit for Tessera on Direct2D, DirectWrite and DirectComposition"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tessera-win = { path = "../tessera-win" }
+thiserror = "2.0.21"
+tracing = "0.1.44"

@@ -1,0 +1,20 @@
+[package]
+name = "tessera-extensions"
+description = "Tessera extension host: built-in widgets and sandboxed Luau extensions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+tessera-config = { path = "../../crates/tessera-config" }
+tessera-win = { path = "../../crates/tessera-win" }
+tracing = "0.1.44"
+
+[build-dependencies]
+embed-resource = "3.0.12"
