@@ -11,7 +11,7 @@ use tessera_model::click::{ClickAction, click_action};
 use tessera_model::tasks::TaskList;
 use tessera_model::window_filter::{self, WindowFacts};
 use tessera_win::shellhook::ShellEvent;
-use tessera_win::top_windows::{self, AppIdentity, WindowHandle};
+use tessera_win::top_windows::{self, AppIdentity, AppIds, WindowHandle};
 use tessera_win::window_actions::{self, Activation};
 
 /// The window reads and actions the tracker needs.
@@ -24,12 +24,16 @@ pub trait WindowSystem {
     fn title(&self, window: WindowHandle) -> String;
     /// Which app the window belongs to.
     fn app(&self, window: WindowHandle) -> AppIdentity;
+    /// Every identifier of the window's app, original letter case (for pins).
+    fn app_ids(&self, window: WindowHandle) -> AppIds;
     /// The window in the foreground, if any.
     fn foreground(&self) -> Option<WindowHandle>;
     /// Restores the window if minimized and brings it to the foreground.
     fn activate(&self, window: WindowHandle) -> Activation;
     /// Minimizes the window.
     fn minimize(&self, window: WindowHandle);
+    /// Asks the window to close (as its X button would).
+    fn close(&self, window: WindowHandle);
 }
 
 /// The real windows, read through `tessera-win`.
@@ -53,6 +57,10 @@ impl WindowSystem for LiveWindows {
         top_windows::app_identity(window)
     }
 
+    fn app_ids(&self, window: WindowHandle) -> AppIds {
+        top_windows::app_ids(window)
+    }
+
     fn foreground(&self) -> Option<WindowHandle> {
         top_windows::foreground_window()
     }
@@ -63,6 +71,10 @@ impl WindowSystem for LiveWindows {
 
     fn minimize(&self, window: WindowHandle) {
         window_actions::minimize(window);
+    }
+
+    fn close(&self, window: WindowHandle) {
+        window_actions::close(window);
     }
 }
 
@@ -129,6 +141,28 @@ impl<S: WindowSystem> Tracker<S> {
             }
         }
         Some(action)
+    }
+
+    /// The identifiers of the app in group `index`, read from its first
+    /// window; `None` if there is no such group.
+    pub fn app_ids(&self, index: usize) -> Option<AppIds> {
+        let first = self.tasks.groups().get(index)?.windows().first()?;
+        Some(self.system.app_ids(WindowHandle::from_key(first.key())))
+    }
+
+    /// Asks every window of the app in group `index` to close. The buttons
+    /// change when the windows actually close (an app may ask to save
+    /// first). Returns how many windows were asked.
+    pub fn close_all(&self, index: usize) -> usize {
+        let Some(group) = self.tasks.groups().get(index) else {
+            return 0;
+        };
+        for window in group.windows() {
+            self.system.close(WindowHandle::from_key(window.key()));
+        }
+        let count = group.windows().len();
+        tracing::info!(button = index, count, "asked windows to close");
+        count
     }
 
     /// Re-reads one window and adds, updates or removes its button.
@@ -224,6 +258,7 @@ mod tests {
     enum Action {
         Activate(u64),
         Minimize(u64),
+        Close(u64),
     }
 
     /// A normal main window.
@@ -300,6 +335,19 @@ mod tests {
             self.get(window).map_or_else(|| program(""), |w| w.app)
         }
 
+        fn app_ids(&self, window: WindowHandle) -> AppIds {
+            match self.app(window).key {
+                AppKey::Aumid(id) => AppIds {
+                    aumid: Some(id),
+                    program: None,
+                },
+                AppKey::Program(path) => AppIds {
+                    aumid: None,
+                    program: Some(path),
+                },
+            }
+        }
+
         fn foreground(&self) -> Option<WindowHandle> {
             self.0.borrow().foreground.map(handle)
         }
@@ -317,6 +365,13 @@ mod tests {
                 .borrow_mut()
                 .actions
                 .push(Action::Minimize(window.key().0));
+        }
+
+        fn close(&self, window: WindowHandle) {
+            self.0
+                .borrow_mut()
+                .actions
+                .push(Action::Close(window.key().0));
         }
     }
 
@@ -543,6 +598,43 @@ mod tests {
         fake.open(1, "a.exe", "A");
         let tracker = Tracker::new(fake.clone());
         assert_eq!(tracker.click(5), None);
+        assert!(fake.actions().is_empty());
+    }
+
+    #[test]
+    fn closing_an_app_asks_each_of_its_windows_to_close() {
+        let fake = FakeWindows::default();
+        fake.open(1, "a.exe", "A one");
+        fake.open(2, "b.exe", "B");
+        fake.open(3, "a.exe", "A two");
+        let tracker = Tracker::new(fake.clone());
+        assert_eq!(tracker.close_all(0), 2);
+        assert_eq!(fake.actions(), [Action::Close(1), Action::Close(3)]);
+        // Nothing is removed until Windows reports the windows gone.
+        assert_eq!(tracker.tasks().groups()[0].windows().len(), 2);
+    }
+
+    #[test]
+    fn app_identifiers_come_from_the_groups_first_window() {
+        let fake = FakeWindows::default();
+        fake.open(1, "a.exe", "A");
+        fake.open(2, "b.exe", "B");
+        let tracker = Tracker::new(fake);
+        assert_eq!(
+            tracker.app_ids(1),
+            Some(AppIds {
+                aumid: None,
+                program: Some("b.exe".to_owned())
+            })
+        );
+        assert_eq!(tracker.app_ids(5), None);
+    }
+
+    #[test]
+    fn closing_a_button_that_no_longer_exists_does_nothing() {
+        let fake = FakeWindows::default();
+        let tracker = Tracker::new(fake.clone());
+        assert_eq!(tracker.close_all(0), 0);
         assert!(fake.actions().is_empty());
     }
 

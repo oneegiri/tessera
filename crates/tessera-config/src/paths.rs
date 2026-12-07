@@ -72,6 +72,12 @@ impl DataDirs {
         &self.config
     }
 
+    /// Path of `config.toml`, the general settings.
+    #[must_use]
+    pub fn config_file(&self) -> PathBuf {
+        self.config.join(crate::config::CONFIG_FILE_NAME)
+    }
+
     /// Path of `state.toml`, where Tessera records changes it must undo.
     #[must_use]
     pub fn state_file(&self) -> PathBuf {

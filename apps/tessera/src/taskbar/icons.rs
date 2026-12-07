@@ -1,5 +1,5 @@
-//! App icons for the taskbar buttons: which to fetch, and fetching them off
-//! the UI thread.
+//! App icons (and app names) for the taskbar buttons: which to fetch, and
+//! fetching them off the UI thread.
 //!
 //! - [`IconCache`] decides: one icon per app at the current pixel size,
 //!   requested once, dropped when the app leaves the bar (last window
@@ -9,6 +9,10 @@
 //! - [`IconWorker`] runs the fetches on a background thread and wakes the UI
 //!   thread when results are ready, so a slow or frozen app never stalls
 //!   the bar.
+//!
+//! The name Windows shows for the app ("Calculator") is looked up with the
+//! icon, since both come from the same shell lookup and both must stay off
+//! the UI thread; the right-click menu shows it.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -17,6 +21,7 @@ use std::thread;
 use anyhow::Context;
 use crossbeam_channel::{Receiver, Sender};
 use tessera_model::app_key::{AppKey, WindowKey};
+use tessera_win::apps;
 use tessera_win::com::ComApartment;
 use tessera_win::gfx::Pixels;
 use tessera_win::icons::IconLoader;
@@ -57,6 +62,8 @@ pub struct IconResult<P> {
     pub size_px: u32,
     /// The icon, or `None` if no source had one.
     pub icon: Option<P>,
+    /// The name Windows shows for the app, if found.
+    pub name: Option<String>,
 }
 
 /// Where an app's icon stands.
@@ -77,6 +84,8 @@ pub struct IconCache<P> {
     size_px: u32,
     /// State per app currently on the taskbar.
     entries: HashMap<AppKey, IconState<P>>,
+    /// Names found for apps currently on the taskbar (not tied to a size).
+    names: HashMap<AppKey, String>,
 }
 
 impl<P> IconCache<P> {
@@ -85,6 +94,7 @@ impl<P> IconCache<P> {
         Self {
             size_px,
             entries: HashMap::new(),
+            names: HashMap::new(),
         }
     }
 
@@ -103,8 +113,9 @@ impl<P> IconCache<P> {
         wanted: impl IntoIterator<Item = (AppKey, IconSource)>,
     ) -> Vec<IconRequest> {
         let wanted: Vec<(AppKey, IconSource)> = wanted.into_iter().collect();
-        self.entries
-            .retain(|app, _| wanted.iter().any(|(wanted_app, _)| wanted_app == app));
+        let is_wanted = |app: &AppKey| wanted.iter().any(|(wanted_app, _)| wanted_app == app);
+        self.entries.retain(|app, _| is_wanted(app));
+        self.names.retain(|app, _| is_wanted(app));
         let mut requests = Vec::new();
         for (app, source) in wanted {
             if !self.entries.contains_key(&app) {
@@ -130,10 +141,15 @@ impl<P> IconCache<P> {
         true
     }
 
-    /// Stores a fetch result. Results for another size, or for apps no
-    /// longer waiting (closed meanwhile), are ignored. Returns whether an
-    /// icon became available or was found missing.
+    /// Stores a fetch result. Results for apps that left the bar meanwhile
+    /// are ignored; so are icons of another size (the name is still kept).
+    /// Returns whether an icon became available or was found missing.
     pub fn deliver(&mut self, result: IconResult<P>) -> bool {
+        if let Some(name) = result.name
+            && self.entries.contains_key(&result.app)
+        {
+            self.names.insert(result.app.clone(), name);
+        }
         if result.size_px != self.size_px {
             return false;
         }
@@ -152,6 +168,11 @@ impl<P> IconCache<P> {
             Some(IconState::Ready(icon)) => Some(icon),
             _ => None,
         }
+    }
+
+    /// The name Windows shows for the app, if found.
+    pub fn name(&self, app: &AppKey) -> Option<&str> {
+        self.names.get(app).map(String::as_str)
     }
 }
 
@@ -214,6 +235,12 @@ fn run_worker(
         .inspect_err(|error| tracing::warn!("icon thread: no imaging: {error:#}"))
         .ok();
     for request in requests {
+        let name = match &request.source {
+            IconSource::Window(window) => apps::window_app_name(WindowHandle::from_key(*window)),
+            IconSource::App { aumid, program } => {
+                apps::app_name(aumid.as_deref(), program.as_deref())
+            }
+        };
         let icon = loader.as_ref().and_then(|loader| {
             let size = request.size_px;
             match &request.source {
@@ -232,6 +259,7 @@ fn run_worker(
             app: request.app,
             size_px: request.size_px,
             icon,
+            name,
         };
         if results.send(result).is_err() {
             break; // The shell is shutting down.
@@ -261,7 +289,41 @@ mod tests {
             app: app(name),
             size_px,
             icon,
+            name: None,
         }
+    }
+
+    fn named(name: &str, size_px: u32, shown: &str) -> IconResult<&'static str> {
+        IconResult {
+            name: Some(shown.to_owned()),
+            ..result(name, size_px, None)
+        }
+    }
+
+    #[test]
+    fn app_name_is_kept_even_without_an_icon() {
+        let mut cache: IconCache<&str> = IconCache::new(36);
+        cache.sync(by_window(&[(1, "calc.exe")]));
+        cache.deliver(named("calc.exe", 36, "Calculator"));
+        assert_eq!(cache.name(&app("calc.exe")), Some("Calculator"));
+    }
+
+    #[test]
+    fn app_name_survives_a_size_change_and_is_forgotten_when_the_app_leaves() {
+        let mut cache: IconCache<&str> = IconCache::new(36);
+        let wanted = by_window(&[(1, "calc.exe")]);
+        cache.sync(wanted.clone());
+        cache.set_size(48);
+        cache.sync(wanted);
+        // A late answer for the old size still carries a usable name.
+        cache.deliver(named("calc.exe", 36, "Calculator"));
+        assert_eq!(cache.name(&app("calc.exe")), Some("Calculator"));
+
+        cache.sync([]);
+        assert_eq!(cache.name(&app("calc.exe")), None);
+        // An answer for an app no longer on the bar adds nothing.
+        cache.deliver(named("calc.exe", 48, "Calculator"));
+        assert_eq!(cache.name(&app("calc.exe")), None);
     }
 
     #[test]

@@ -245,9 +245,18 @@ pub enum WindowEvent {
     /// A fullscreen app (game, video, presentation) started (`true`) or the
     /// last one ended (`false`) on this window's monitor.
     FullscreenApp(bool),
-    /// The mouse moved over, left, or pressed/released its left button on
-    /// the window.
+    /// The mouse moved over, left, or pressed/released a button on the
+    /// window.
     Pointer(PointerEvent),
+}
+
+/// A mouse button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseButton {
+    /// The primary (usually left) button.
+    Left,
+    /// The secondary (usually right) button, which opens menus.
+    Right,
 }
 
 /// A position inside a window, in pixels from its top-left corner.
@@ -266,10 +275,10 @@ pub enum PointerEvent {
     Move(Point),
     /// The pointer left the window.
     Leave,
-    /// The left button went down here.
-    Press(Point),
-    /// The left button came up here.
-    Release(Point),
+    /// A mouse button went down here.
+    Press(Point, MouseButton),
+    /// A mouse button came up here.
+    Release(Point, MouseButton),
 }
 
 thread_local! {

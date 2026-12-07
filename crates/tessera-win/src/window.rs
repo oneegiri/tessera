@@ -21,13 +21,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, IDC_ARROW, LoadCursorW,
     MA_NOACTIVATE, RegisterClassExW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetWindowPos, ShowWindow,
     WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_QUERYENDSESSION, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_MOUSEMOVE, WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::appbar::{self, APPBAR_CALLBACK_MESSAGE};
-use crate::message_loop::{LoopEvent, Point, PointerEvent, WindowEvent, WindowId, post_event};
+use crate::message_loop::{
+    LoopEvent, MouseButton, Point, PointerEvent, WindowEvent, WindowId, post_event,
+};
 use crate::monitor::PixelRect;
 use crate::shellhook;
 
@@ -290,11 +292,33 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            post_pointer(window, PointerEvent::Press(point_from(lparam)));
+            post_pointer(
+                window,
+                PointerEvent::Press(point_from(lparam), MouseButton::Left),
+            );
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            post_pointer(window, PointerEvent::Release(point_from(lparam)));
+            post_pointer(
+                window,
+                PointerEvent::Release(point_from(lparam), MouseButton::Left),
+            );
+            LRESULT(0)
+        }
+        WM_RBUTTONDOWN => {
+            post_pointer(
+                window,
+                PointerEvent::Press(point_from(lparam), MouseButton::Right),
+            );
+            LRESULT(0)
+        }
+        // Handled here rather than passed to DefWindowProcW, which would
+        // turn it into a WM_CONTEXTMENU nobody asked for.
+        WM_RBUTTONUP => {
+            post_pointer(
+                window,
+                PointerEvent::Release(point_from(lparam), MouseButton::Right),
+            );
             LRESULT(0)
         }
         // Clicking a shell surface must not take focus from the user's app.

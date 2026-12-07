@@ -23,11 +23,12 @@ use tessera_ui::geometry::{Color, Scale};
 use tessera_ui::presenter::{DirectBackend, Presenter};
 use tessera_ui::scene::{DrawCommand, Pixels, Rect, Scene};
 use tessera_win::appbar::{self, AppBar, Edge};
+use tessera_win::menu::{self, MenuEntry, ScreenPoint};
 use tessera_win::message_loop::{Point, PointerEvent, WindowId};
 use tessera_win::monitor::{self, MonitorInfo, PixelRect};
 use tessera_win::window::Window;
 
-use super::pointer::PointerState;
+use super::pointer::{Click, PointerState};
 
 /// Bar height in DIPs (Windows 11's taskbar is 48 DIPs tall).
 const BAR_HEIGHT_DIP: f32 = 48.0;
@@ -416,10 +417,25 @@ impl TaskbarWindow {
         self.redraw()
     }
 
+    /// Shows a popup menu opening upwards from the bar's top edge, at the
+    /// horizontal position `at` (window pixels, e.g. where a right-click
+    /// ended). Blocks until the menu closes; returns the chosen entry's id.
+    /// A menu that can't be built is logged and counts as dismissed.
+    pub fn show_menu(&self, entries: &[MenuEntry], at: Point) -> Option<u32> {
+        let anchor = ScreenPoint {
+            x: self.rect.x + at.x,
+            y: self.rect.y,
+        };
+        menu::show_popup(self.presenter.backend().window(), entries, anchor)
+            .inspect_err(|error| tracing::error!("cannot show the menu: {error:#}"))
+            .ok()
+            .flatten()
+    }
+
     /// Applies a mouse event, redrawing if the hover or press changed.
-    /// Returns the button that was clicked, if any. A failed redraw is
+    /// Returns the click, if this event completed one. A failed redraw is
     /// logged; the click still counts.
-    pub fn handle_pointer(&mut self, event: PointerEvent) -> Option<usize> {
+    pub fn handle_pointer(&mut self, event: PointerEvent) -> Option<Click> {
         let slots = self.slots();
         let before = (self.hovered(&slots), self.pointer.pressed());
         let clicked = self.pointer.handle(event, |point| hit_test(&slots, point));

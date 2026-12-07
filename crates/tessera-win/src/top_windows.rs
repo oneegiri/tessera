@@ -269,6 +269,43 @@ pub(crate) fn raw_identity(window: WindowHandle) -> RawIdentity {
     }
 }
 
+/// Both identifiers of an app, with their original letter case, for saving
+/// a pin. Either may be missing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AppIds {
+    /// The AppUserModelID, if the app has one.
+    pub aumid: Option<String>,
+    /// The program path, if known.
+    pub program: Option<String>,
+}
+
+/// Every identifier known for the app that owns `window`: its
+/// AppUserModelID and its program path. Unlike [`app_identity`], which
+/// stops at the first one found, this also reads the program path of a
+/// window that carries its own AppUserModelID, so a pin can match the app
+/// either way. Empty for a Store app frame whose app is detached (the frame
+/// host is not the app), and the frame host's path is never reported.
+///
+/// Uses COM like [`app_identity`]; quick (no waiting on other apps).
+#[must_use]
+pub fn app_ids(window: WindowHandle) -> AppIds {
+    let raw = raw_identity(window);
+    if raw.provisional {
+        return AppIds::default();
+    }
+    let program = if raw.program.is_empty() {
+        process_id(window.hwnd())
+            .and_then(Process::open)
+            .and_then(|process| process.path())
+    } else {
+        Some(raw.program)
+    };
+    AppIds {
+        aumid: raw.aumid,
+        program: program.filter(|path| !path.is_empty() && !is_frame_host(path)),
+    }
+}
+
 /// Whether `path` is the Store app frame host.
 fn is_frame_host(path: &str) -> bool {
     path.rsplit(['\\', '/'])
@@ -315,6 +352,12 @@ fn window_aumid(hwnd: HWND) -> Option<String> {
     // SAFETY: reads the window's property store; fails cleanly (Err) when
     // COM isn't initialized or the window has none.
     let store: IPropertyStore = unsafe { SHGetPropertyStoreForWindow(hwnd) }.ok()?;
+    store_aumid(&store)
+}
+
+/// The AppUserModelID stored in a property store (a window's or a
+/// shortcut's), if any.
+pub(crate) fn store_aumid(store: &IPropertyStore) -> Option<String> {
     let key = PKEY_AppUserModel_ID;
     // SAFETY: valid key pointer; the returned value is owned by the guard.
     let value = PropVariant(unsafe { store.GetValue(&raw const key) }.ok()?);
@@ -325,7 +368,7 @@ fn window_aumid(hwnd: HWND) -> Option<String> {
 }
 
 /// Copies a COM-allocated string and frees it.
-fn take_co_string(text: PWSTR) -> String {
+pub(crate) fn take_co_string(text: PWSTR) -> String {
     // SAFETY: `text` is a NUL-terminated string from a COM allocator.
     let copy = unsafe { text.to_string() }.unwrap_or_default();
     // SAFETY: frees the allocation exactly once; `text` isn't used after.
@@ -417,6 +460,28 @@ mod tests {
     #[test]
     fn null_handle_is_not_a_window() {
         assert_eq!(WindowHandle::from_hwnd(HWND::default()), None);
+    }
+
+    #[test]
+    #[ignore = "needs a desktop session with at least one app window; run manually with --ignored"]
+    fn open_app_windows_report_a_program_path_that_is_not_the_frame_host() {
+        use tessera_model::window_filter::shows_on_taskbar;
+        let _com = crate::com::ComApartment::single_threaded().unwrap();
+        let windows: Vec<WindowHandle> = top_level_windows()
+            .into_iter()
+            .filter(|&w| facts(w).is_some_and(|f| shows_on_taskbar(&f)))
+            .collect();
+        assert!(!windows.is_empty());
+        for window in windows {
+            let ids = app_ids(window);
+            if let Some(program) = &ids.program {
+                assert!(!is_frame_host(program), "{program}");
+            }
+            assert!(
+                ids.aumid.is_some() || ids.program.is_some() || raw_identity(window).provisional,
+                "{ids:?}"
+            );
+        }
     }
 
     #[test]

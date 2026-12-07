@@ -37,18 +37,21 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
-use taskbar::TaskbarApps;
 use taskbar::bar::TaskbarWindow;
 use taskbar::icons::IconWorker;
 use taskbar::launcher::Launcher;
+use taskbar::pins::PinSaver;
+use taskbar::pointer::Click;
 use taskbar::tracker::{LiveWindows, WindowSystem};
+use taskbar::{Helpers, TaskbarApps};
+use tessera_config::config::Config;
 use tessera_config::logging::{self, Process};
 use tessera_config::paths::DataDirs;
 use tessera_win::com::ComApartment;
 use tessera_win::instance::{self, InstanceError, SingleInstance};
 use tessera_win::message_loop::{
-    self, Flow, HotKey, LoopEvent, LoopWaker, Modifiers, Timer, VIRTUAL_KEY, VK_F11, VK_F12,
-    WindowEvent,
+    self, Flow, HotKey, LoopEvent, LoopWaker, Modifiers, MouseButton, Timer, VIRTUAL_KEY, VK_F11,
+    VK_F12, WindowEvent,
 };
 use tessera_win::shellhook::ShellHook;
 
@@ -151,13 +154,15 @@ fn run() -> anyhow::Result<()> {
     };
 
     match options.command {
-        Command::Run => run_shell(&dirs, started, None)?,
+        Command::Run => run_shell(&dirs, started, options.safe_mode, None)?,
         Command::RestoreExplorer => {
             takeover::restore(&takeover::ExplorerTaskbar, &state_file)
                 .context("cannot restore the taskbar")?;
         }
         Command::DebugHideTest => run_hide_test(&state_file)?,
-        Command::DebugCrash => run_shell(&dirs, started, Some(CRASH_TEST_DELAY))?,
+        Command::DebugCrash => {
+            run_shell(&dirs, started, options.safe_mode, Some(CRASH_TEST_DELAY))?
+        }
     }
     tracing::info!("Tessera shell exiting");
     Ok(())
@@ -175,6 +180,7 @@ fn run() -> anyhow::Result<()> {
 fn run_shell(
     dirs: &DataDirs,
     started: Instant,
+    safe_mode: bool,
     crash_after: Option<Duration>,
 ) -> anyhow::Result<()> {
     let state_file = dirs.state_file();
@@ -184,8 +190,14 @@ fn run_shell(
     let _com = ComApartment::single_threaded()
         .inspect_err(|error| tracing::warn!("COM unavailable: {error:#}"))
         .ok();
+    let config = load_config(dirs, safe_mode);
     // A small file, read once before the first frame so pins appear with it.
-    let pins = taskbar::pins::load(&dirs.pins_file());
+    let mut pins = taskbar::pins::load(&dirs.pins_file());
+    // First run: start from the pins of Windows' own taskbar (a few small
+    // shortcut files, read once; saved below so this never repeats).
+    if pins.first_run {
+        pins.pins = taskbar::import::import_windows_pins(config.adapters.taskband_order);
+    }
     let mut bar = TaskbarWindow::show().context("cannot show Tessera's bar")?;
     tracing::info!(
         elapsed_ms = started.elapsed().as_millis(),
@@ -224,7 +236,26 @@ fn run_shell(
     let launcher = Launcher::start()
         .inspect_err(|error| tracing::warn!("starting pinned apps unavailable: {error:#}"))
         .ok();
-    let mut apps = TaskbarApps::new(LiveWindows, pins, bar.icon_size_px(), icon_worker, launcher);
+    // A damaged pins file is never overwritten; pin changes then last until exit.
+    let saver = if pins.can_save {
+        PinSaver::start(dirs.pins_file())
+            .inspect_err(|error| tracing::warn!("saving pins unavailable: {error:#}"))
+            .ok()
+    } else {
+        None
+    };
+    // Saved even when nothing was imported, so the import runs only once.
+    if pins.first_run
+        && let Some(saver) = &saver
+    {
+        saver.save(&pins.pins);
+    }
+    let helpers = Helpers {
+        icons: icon_worker,
+        launcher,
+        saver,
+    };
+    let mut apps = TaskbarApps::new(LiveWindows, pins.pins, bar.icon_size_px(), helpers);
     show_buttons(&mut bar, &apps);
 
     message_loop::run(|event| match event {
@@ -278,8 +309,20 @@ fn run_shell(
                 WindowEvent::Pointer(pointer) => {
                     // The bar's look follows from the window events that the
                     // action triggers (activation, minimize), not from the click.
-                    if let Some(button) = bar.handle_pointer(pointer) {
-                        apps.click(button);
+                    match bar.handle_pointer(pointer) {
+                        Some(click) if click.mouse == MouseButton::Left => {
+                            apps.click(click.index);
+                        }
+                        Some(click) => {
+                            let pins_changed = show_button_menu(&bar, &mut apps, click);
+                            // Worker wake-ups sent while the menu was open
+                            // were lost (see `tessera_win::menu`).
+                            let icons_changed = apps.collect_icons();
+                            if pins_changed || icons_changed {
+                                show_buttons(&mut bar, &apps);
+                            }
+                        }
+                        None => {}
                     }
                 }
             }
@@ -293,12 +336,46 @@ fn run_shell(
     hidden.restore().context("cannot restore the taskbar")
 }
 
+/// Reads `config.toml` (defaults if missing; a damaged file is logged and
+/// the defaults are used) and applies `--safe-mode`.
+fn load_config(dirs: &DataDirs, safe_mode: bool) -> Config {
+    let config = Config::load(&dirs.config_file()).unwrap_or_else(|error| {
+        tracing::error!("config file is damaged; using the defaults: {error:#}");
+        Config::default()
+    });
+    let config = config.effective(safe_mode);
+    tracing::info!(adapters = ?config.adapters, "settings loaded");
+    config
+}
+
 /// Shows the pinned and running apps' buttons on the bar. A drawing failure
 /// is logged; the bar keeps its previous frame.
 fn show_buttons<S: WindowSystem>(bar: &mut TaskbarWindow, apps: &TaskbarApps<S>) {
     if let Err(error) = bar.set_buttons(apps.buttons()) {
         tracing::error!("drawing the taskbar buttons failed: {error:#}");
     }
+}
+
+/// Shows the right-click menu of the clicked button and carries out the
+/// chosen entry. The buttons can't change while the menu is open (window
+/// events wait until it closes), so the index still means the same app.
+/// Returns whether the buttons changed (pinned or unpinned).
+fn show_button_menu<S: WindowSystem>(
+    bar: &TaskbarWindow,
+    apps: &mut TaskbarApps<S>,
+    click: Click,
+) -> bool {
+    let Some(menu) = apps.menu(click.index) else {
+        return false;
+    };
+    let chosen = bar
+        .show_menu(&menu.entries(), click.at)
+        .and_then(|id| menu.item_for(id));
+    let Some(item) = chosen else {
+        return false;
+    };
+    tracing::info!(button = click.index, ?item, "menu entry chosen");
+    apps.run_menu(click.index, item)
 }
 
 /// Releases the bar's screen space and restores the taskbar when Windows

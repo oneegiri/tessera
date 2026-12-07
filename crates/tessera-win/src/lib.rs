@@ -9,6 +9,7 @@
 //! Undocumented Windows behaviour is confined to dedicated adapter modules,
 //! each behind a build check and a config flag, with a documented fallback.
 
+pub mod adapters;
 pub mod appbar;
 pub mod apps;
 pub mod com;
@@ -18,9 +19,11 @@ pub mod explorer;
 pub mod gfx;
 pub mod icons;
 pub mod instance;
+pub mod menu;
 pub mod message_loop;
 pub mod monitor;
 pub mod shellhook;
+pub mod shortcuts;
 pub mod top_windows;
 pub mod version;
 pub mod window;

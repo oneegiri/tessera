@@ -1,5 +1,5 @@
 //! Doing things to other apps' windows from the taskbar: bringing one to the
-//! front, minimizing one.
+//! front, minimizing one, asking one to close.
 //!
 //! Windows limits which program may move another window to the foreground
 //! ("foreground lock"), so a stray program can't steal focus. A click on
@@ -13,12 +13,14 @@
 //! All calls are asynchronous or return immediately, so a frozen app can
 //! never freeze Tessera.
 
+use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
     VK_MENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    IsIconic, SW_MINIMIZE, SW_RESTORE, SetForegroundWindow, ShowWindowAsync,
+    IsIconic, PostMessageW, SC_CLOSE, SW_MINIMIZE, SW_RESTORE, SetForegroundWindow,
+    ShowWindowAsync, WM_SYSCOMMAND,
 };
 
 use crate::top_windows::WindowHandle;
@@ -53,6 +55,24 @@ pub fn minimize(window: WindowHandle) {
     // SAFETY: ShowWindowAsync posts the request and never waits for the app;
     // a stale handle just fails. The previous state isn't needed.
     let _ = unsafe { ShowWindowAsync(window.hwnd(), SW_MINIMIZE) };
+}
+
+/// Asks `window` to close, exactly as clicking its X button would: the app
+/// may still ask to save changes, or refuse. Posted, so it returns at once
+/// even if the app is frozen.
+pub fn close(window: WindowHandle) {
+    // SAFETY: posts a message without pointers; a stale handle just fails.
+    let posted = unsafe {
+        PostMessageW(
+            Some(window.hwnd()),
+            WM_SYSCOMMAND,
+            WPARAM(SC_CLOSE as usize),
+            LPARAM(0),
+        )
+    };
+    if let Err(error) = posted {
+        tracing::warn!("could not ask a window to close: {error}");
+    }
 }
 
 /// The activation sequence: try, and only if refused, tap Alt and try again.
