@@ -1,14 +1,23 @@
 //! `config.toml`: Tessera's general settings.
 //!
-//! For now it only holds the `[adapters]` switches: one per undocumented
-//! Windows feature Tessera relies on (see CLAUDE.md section 7), so a Windows
-//! update that breaks one can be worked around by turning it off. A missing
-//! file, section or key means the default (every adapter on). The file is
-//! only read; nothing writes it until the Settings window exists.
+//! Sections so far:
+//! - `[clock]`: the taskbar clock.
+//! - `[adapters]`: one switch per undocumented Windows feature Tessera
+//!   relies on (see CLAUDE.md section 7), so a Windows update that breaks one
+//!   can be worked around by turning it off.
+//!
+//! A missing file, section or key means the default (seconds hidden, every
+//! adapter on). The file is only read; nothing writes it until the Settings
+//! window exists.
 //!
 //! ```toml
+//! [clock]
+//! show_seconds = true      # wakes Tessera once per second
+//!
 //! [adapters]
 //! taskband_order = false   # import Windows' pins alphabetically instead
+//! tray_host = false        # show no tray icons (Explorer keeps them)
+//! tray_promoted = false    # ignore Windows' "show this icon" choices
 //! ```
 
 use std::path::Path;
@@ -23,9 +32,21 @@ pub const CONFIG_FILE_NAME: &str = "config.toml";
 /// Everything in `config.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
+    /// The taskbar clock.
+    #[serde(default)]
+    pub clock: ClockConfig,
     /// Switches for the undocumented-API adapters.
     #[serde(default)]
     pub adapters: Adapters,
+}
+
+/// The `[clock]` section.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClockConfig {
+    /// Show seconds (the clock then updates every second instead of every
+    /// minute).
+    #[serde(default)]
+    pub show_seconds: bool,
 }
 
 /// One switch per adapter; `true` lets Tessera use it.
@@ -35,12 +56,22 @@ pub struct Adapters {
     /// importing them (otherwise they are imported alphabetically).
     #[serde(default = "enabled")]
     pub taskband_order: bool,
+    /// Receive the apps' tray icons by acting as the taskbar's tray window
+    /// (otherwise Tessera shows no tray icons).
+    #[serde(default = "enabled")]
+    pub tray_host: bool,
+    /// Read which tray icons the user chose to show in Windows' settings
+    /// (otherwise icons not listed in `tray.toml` start hidden).
+    #[serde(default = "enabled")]
+    pub tray_promoted: bool,
 }
 
 impl Default for Adapters {
     fn default() -> Self {
         Self {
             taskband_order: enabled(),
+            tray_host: enabled(),
+            tray_promoted: enabled(),
         }
     }
 }
@@ -74,6 +105,8 @@ impl Config {
     pub fn effective(mut self, safe_mode: bool) -> Self {
         if safe_mode {
             self.adapters.taskband_order = false;
+            self.adapters.tray_host = false;
+            self.adapters.tray_promoted = false;
         }
         self
     }
@@ -98,8 +131,10 @@ mod tests {
     fn adapters_are_on_when_nothing_is_configured() {
         let path = test_file("empty", "");
         assert!(Config::load(&path).unwrap().adapters.taskband_order);
+        assert!(Config::load(&path).unwrap().adapters.tray_host);
         let path = test_file("section", "[adapters]\n");
         assert!(Config::load(&path).unwrap().adapters.taskband_order);
+        assert!(Config::load(&path).unwrap().adapters.tray_host);
     }
 
     #[test]
@@ -109,8 +144,18 @@ mod tests {
     }
 
     #[test]
+    fn seconds_are_hidden_unless_asked_for() {
+        let path = test_file("clock-default", "[adapters]\n");
+        assert!(!Config::load(&path).unwrap().clock.show_seconds);
+        let path = test_file("clock-seconds", "[clock]\nshow_seconds = true\n");
+        assert!(Config::load(&path).unwrap().clock.show_seconds);
+    }
+
+    #[test]
     fn safe_mode_switches_every_adapter_off() {
         assert!(!Config::default().effective(true).adapters.taskband_order);
+        assert!(!Config::default().effective(true).adapters.tray_host);
+        assert!(!Config::default().effective(true).adapters.tray_promoted);
         assert!(Config::default().effective(false).adapters.taskband_order);
     }
 

@@ -8,5 +8,7 @@
 //! section 7 for the full list.
 //!
 //! - [`taskband_order`]: the order of Windows' taskbar pins.
+//! - [`tray_promoted`]: which tray icons the user chose to show in Windows.
 
 pub mod taskband_order;
+pub mod tray_promoted;

@@ -177,6 +177,18 @@ impl IconLoader {
         self.to_pixels(&source.cast().ok()?, size)
     }
 
+    /// An icon picture (e.g. a tray icon's) as `size` × `size` pixels.
+    /// `None` if the size is invalid or the icon can't be read.
+    pub(crate) fn icon_pixels(&self, icon: HICON, size: u32) -> Option<Pixels> {
+        if size == 0 || size > MAX_ICON_PX {
+            return None;
+        }
+        // SAFETY: the caller keeps `icon` alive for the call; WIC copies it
+        // immediately and doesn't take ownership.
+        let source = unsafe { self.wic.CreateBitmapFromHICON(icon) }.ok()?;
+        self.to_pixels(&source.cast().ok()?, size)
+    }
+
     /// Scales `source` to `size` × `size` and converts it to premultiplied BGRA.
     fn to_pixels(&self, source: &IWICBitmapSource, size: u32) -> Option<Pixels> {
         let (mut width, mut height) = (0, 0);

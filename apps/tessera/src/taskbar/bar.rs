@@ -1,5 +1,5 @@
 //! The taskbar window: one button per pinned or running app, centred,
-//! Windows 11 style.
+//! Windows 11 style, and the clock (time above date) at the right end.
 //!
 //! Each button shows the app's icon, a soft highlight while the pointer is
 //! over it (dimmer while pressed), a blue pill under the app in the
@@ -21,13 +21,14 @@ use std::sync::Arc;
 use anyhow::Context;
 use tessera_ui::geometry::{Color, Scale};
 use tessera_ui::presenter::{DirectBackend, Presenter};
-use tessera_ui::scene::{DrawCommand, Pixels, Rect, Scene};
+use tessera_ui::scene::{DrawCommand, Pixels, Rect, Scene, TextAlign};
 use tessera_win::appbar::{self, AppBar, Edge};
 use tessera_win::menu::{self, MenuEntry, ScreenPoint};
 use tessera_win::message_loop::{Point, PointerEvent, WindowId};
 use tessera_win::monitor::{self, MonitorInfo, PixelRect};
 use tessera_win::window::Window;
 
+use super::clock::ClockText;
 use super::pointer::{Click, PointerState};
 
 /// Bar height in DIPs (Windows 11's taskbar is 48 DIPs tall).
@@ -51,6 +52,21 @@ const HIGHLIGHT_RADIUS_DIP: f32 = 4.0;
 const ICON_DIP: f32 = 24.0;
 /// Corner radius of the grey square shown while an icon is missing.
 const PLACEHOLDER_RADIUS_DIP: f32 = 4.0;
+/// Width of the clock's column at the right end, in DIPs (fits the time
+/// with seconds and a 12-hour suffix, and short dates).
+const CLOCK_WIDTH_DIP: f32 = 88.0;
+/// Gap between the clock's column and the bar's right edge, in DIPs.
+const CLOCK_MARGIN_DIP: f32 = 6.0;
+/// Clock text size in DIPs (Windows 11's clock uses 12).
+const CLOCK_TEXT_DIP: f32 = 12.0;
+/// Height of each of the clock's two lines, in DIPs.
+const CLOCK_LINE_DIP: f32 = 16.0;
+/// Width of one tray icon's column, in DIPs.
+const TRAY_SLOT_DIP: f32 = 24.0;
+/// Tray icon size in DIPs (Windows draws tray icons at 16 DIPs).
+const TRAY_ICON_DIP: f32 = 16.0;
+/// Gap between the tray icons and the clock, in DIPs.
+const TRAY_GAP_DIP: f32 = 4.0;
 /// Height of the running/active indicator, in DIPs.
 const INDICATOR_HEIGHT_DIP: f32 = 3.0;
 /// Gap between the indicator and the bottom of the highlight, in DIPs.
@@ -97,11 +113,65 @@ const RUNNING_INDICATOR_COLOR: Color = Color::rgb(0x9D, 0x9D, 0x9D);
 
 /// Font family (present on both Windows 10 and 11; skins will choose later).
 const FONT_FAMILY: &str = "Segoe UI";
+/// Windows' symbol font, present on both Windows 10 and 11.
+const ICON_FONT: &str = "Segoe MDL2 Assets";
+/// The ^ glyph (ChevronUp in [`ICON_FONT`]).
+const CHEVRON_UP: &str = "\u{E70E}";
+/// The v glyph (ChevronDown in [`ICON_FONT`]).
+const CHEVRON_DOWN: &str = "\u{E70D}";
+/// Size of the ^ glyph, in DIPs.
+const CHEVRON_TEXT_DIP: f32 = 12.0;
 /// The reminder shown at the left of the bar.
 pub const HINT_TEXT: &str = "Tessera · Ctrl+Alt+Shift+F12 to exit";
 
 /// The edge the bar is attached to.
 const BAR_EDGE: Edge = Edge::Bottom;
+
+/// Something on the bar that reacts to the mouse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    /// App button number `n`, in button order.
+    App(usize),
+    /// The clock.
+    Clock,
+    /// Tray icon number `n`, in tray order.
+    Tray(usize),
+    /// The ^ button that opens the hidden-icons panel.
+    Chevron,
+}
+
+/// The ^ button that opens the hidden-icons panel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Chevron {
+    /// No icons are hidden, so there is no button.
+    #[default]
+    Hidden,
+    /// Shown, panel closed (an upward arrow).
+    Closed,
+    /// Shown, panel open (a downward arrow on a highlight).
+    Open,
+}
+
+/// What one tray icon shows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrayButton {
+    /// The icon's picture; `None` if the app gave none or it can't be read
+    /// (a grey square is shown instead).
+    pub icon: Option<Arc<Pixels>>,
+}
+
+/// Everything the bar shows besides the pointer's hover and press.
+#[derive(Debug, Clone, Copy)]
+pub struct BarContent<'a> {
+    /// The app buttons, in order.
+    pub buttons: &'a [Button],
+    /// The visible tray icons, in order.
+    pub tray: &'a [TrayButton],
+    /// The ^ button for the hidden icons.
+    pub chevron: Chevron,
+    /// The clock's text.
+    pub clock: &'a ClockText,
+}
 
 /// What one button shows.
 #[derive(Debug, Clone, PartialEq)]
@@ -163,15 +233,187 @@ pub fn button_slots(width: u32, height: u32, scale: Scale, count: usize) -> Vec<
         .collect()
 }
 
-/// Which slot contains `point`, if any. Each slot includes its left and top
-/// edges but not its right and bottom ones, so neighbours never overlap.
+/// Tray icon size in pixels at a given scale.
 #[must_use]
-pub fn hit_test(slots: &[Rect], point: Point) -> Option<usize> {
+pub fn tray_icon_size_px(scale: Scale) -> u32 {
+    scale.px_round(TRAY_ICON_DIP)
+}
+
+/// The columns of `count` tray icons: full bar height, side by side, ending
+/// just left of the clock, on whole pixels.
+#[must_use]
+pub fn tray_slots(width: u32, height: u32, scale: Scale, count: usize) -> Vec<Rect> {
+    let slot = whole_px(scale, TRAY_SLOT_DIP);
+    let end = clock_slot(width, height, scale).x - whole_px(scale, TRAY_GAP_DIP);
+    #[expect(clippy::cast_precision_loss, reason = "sizes and counts are tiny")]
+    let (height, count_f) = (height as f32, count as f32);
+    let start = end - slot * count_f;
+    (0..count)
+        .map(|index| {
+            #[expect(clippy::cast_precision_loss, reason = "icon counts are tiny")]
+            let x = start + slot * index as f32;
+            Rect {
+                x,
+                y: 0.0,
+                width: slot,
+                height,
+            }
+        })
+        .collect()
+}
+
+/// The ^ button's column: as wide as a tray icon's, just left of the
+/// `tray_count` tray icons.
+#[must_use]
+pub fn chevron_slot(width: u32, height: u32, scale: Scale, tray_count: usize) -> Rect {
+    let slot = whole_px(scale, TRAY_SLOT_DIP);
+    let end = clock_slot(width, height, scale).x - whole_px(scale, TRAY_GAP_DIP);
+    #[expect(clippy::cast_precision_loss, reason = "sizes and counts are tiny")]
+    let (height, count) = (height as f32, tray_count as f32);
+    Rect {
+        x: end - slot * (count + 1.0),
+        y: 0.0,
+        width: slot,
+        height,
+    }
+}
+
+/// The clock's column: full bar height at the right end, on whole pixels.
+#[must_use]
+pub fn clock_slot(width: u32, height: u32, scale: Scale) -> Rect {
+    let clock_width = whole_px(scale, CLOCK_WIDTH_DIP);
+    #[expect(clippy::cast_precision_loss, reason = "sizes are tiny")]
+    let (width, height) = (width as f32, height as f32);
+    Rect {
+        x: (width - whole_px(scale, CLOCK_MARGIN_DIP) - clock_width).max(0.0),
+        y: 0.0,
+        width: clock_width,
+        height,
+    }
+}
+
+/// Whether `rect` contains `point`, including its left and top edges but
+/// not its right and bottom ones, so neighbours never overlap.
+fn contains(rect: &Rect, point: Point) -> bool {
     #[expect(clippy::cast_precision_loss, reason = "window coordinates are tiny")]
     let (x, y) = (point.x as f32, point.y as f32);
-    slots.iter().position(|slot| {
-        x >= slot.x && x < slot.x + slot.width && y >= slot.y && y < slot.y + slot.height
-    })
+    x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height
+}
+
+/// Which slot contains `point`, if any.
+#[must_use]
+pub fn hit_test(slots: &[Rect], point: Point) -> Option<usize> {
+    slots.iter().position(|slot| contains(slot, point))
+}
+
+/// The bar's clickable areas besides the app buttons.
+#[derive(Debug, Clone, Copy)]
+pub struct RightSide<'a> {
+    /// The tray icons' columns.
+    pub tray: &'a [Rect],
+    /// The ^ button's column, if it is shown.
+    pub chevron: Option<Rect>,
+    /// The clock's column.
+    pub clock: Rect,
+}
+
+/// What is under `point`: an app button (they win if a very narrow screen
+/// makes them overlap the tray or clock), else a tray icon, else the ^
+/// button, else the clock, else nothing.
+#[must_use]
+pub fn hit_target(slots: &[Rect], right: RightSide<'_>, point: Point) -> Option<Target> {
+    hit_test(slots, point)
+        .map(Target::App)
+        .or_else(|| hit_test(right.tray, point).map(Target::Tray))
+        .or_else(|| {
+            right
+                .chevron
+                .filter(|chevron| contains(chevron, point))
+                .map(|_| Target::Chevron)
+        })
+        .or_else(|| contains(&right.clock, point).then_some(Target::Clock))
+}
+
+/// Draws one tray icon in `slot`: highlight (if any), then the picture.
+fn push_tray_button(
+    scene: &mut Scene,
+    scale: Scale,
+    slot: &Rect,
+    button: &TrayButton,
+    state: ButtonState,
+) {
+    let highlight_height = whole_px(scale, HIGHLIGHT_DIP);
+    let background = match state {
+        ButtonState::Pressed => Some(PRESSED_BACKGROUND),
+        ButtonState::Hovered => Some(HOVER_BACKGROUND),
+        ButtonState::Idle => None,
+    };
+    if let Some(color) = background {
+        scene.push(DrawCommand::RoundedRect {
+            rect: Rect {
+                y: ((slot.height - highlight_height) / 2.0).round(),
+                height: highlight_height,
+                ..*slot
+            },
+            radius: scale.px(HIGHLIGHT_RADIUS_DIP),
+            color,
+        });
+    }
+    let side = whole_px(scale, TRAY_ICON_DIP);
+    let icon = centred_in(slot, side, ((slot.height - side) / 2.0).round(), side);
+    scene.push(match &button.icon {
+        Some(pixels) => DrawCommand::Image {
+            pixels: Arc::clone(pixels),
+            rect: icon,
+        },
+        None => DrawCommand::RoundedRect {
+            rect: icon,
+            radius: scale.px(PLACEHOLDER_RADIUS_DIP) / 2.0,
+            color: PLACEHOLDER_COLOR,
+        },
+    });
+}
+
+/// Draws the ^ button in `slot`: highlight (always while the panel is
+/// open), then the arrow glyph, pointing down while the panel is open.
+fn push_chevron(
+    scene: &mut Scene,
+    scale: Scale,
+    slot: &Rect,
+    chevron: Chevron,
+    state: ButtonState,
+) {
+    let glyph = match chevron {
+        Chevron::Hidden => return,
+        Chevron::Closed => CHEVRON_UP,
+        Chevron::Open => CHEVRON_DOWN,
+    };
+    let background = match state {
+        ButtonState::Pressed => Some(PRESSED_BACKGROUND),
+        ButtonState::Hovered => Some(HOVER_BACKGROUND),
+        ButtonState::Idle if chevron == Chevron::Open => Some(ACTIVE_BACKGROUND),
+        ButtonState::Idle => None,
+    };
+    let highlight_height = whole_px(scale, HIGHLIGHT_DIP);
+    if let Some(color) = background {
+        scene.push(DrawCommand::RoundedRect {
+            rect: Rect {
+                y: ((slot.height - highlight_height) / 2.0).round(),
+                height: highlight_height,
+                ..*slot
+            },
+            radius: scale.px(HIGHLIGHT_RADIUS_DIP),
+            color,
+        });
+    }
+    scene.push(DrawCommand::Text {
+        text: glyph.to_owned(),
+        rect: *slot,
+        align: TextAlign::Center,
+        font_family: ICON_FONT.to_owned(),
+        size: scale.px(CHEVRON_TEXT_DIP),
+        color: TEXT_COLOR,
+    });
 }
 
 /// A `size` × `height` rectangle centred horizontally in `slot`, with its top
@@ -243,6 +485,58 @@ fn push_button(scene: &mut Scene, scale: Scale, slot: &Rect, button: &Button, st
     });
 }
 
+/// Draws the clock in `slot`: highlight (if any), then the time above the
+/// date.
+fn push_clock(scene: &mut Scene, scale: Scale, slot: &Rect, clock: &ClockText, state: ButtonState) {
+    let highlight_height = whole_px(scale, HIGHLIGHT_DIP);
+    let highlight = Rect {
+        y: ((slot.height - highlight_height) / 2.0).round(),
+        height: highlight_height,
+        ..*slot
+    };
+    let background = match state {
+        ButtonState::Pressed => Some(PRESSED_BACKGROUND),
+        ButtonState::Hovered => Some(HOVER_BACKGROUND),
+        ButtonState::Idle => None,
+    };
+    if let Some(color) = background {
+        scene.push(DrawCommand::RoundedRect {
+            rect: highlight,
+            radius: scale.px(HIGHLIGHT_RADIUS_DIP),
+            color,
+        });
+    }
+    let line = whole_px(scale, CLOCK_LINE_DIP);
+    let middle = (slot.height / 2.0).round();
+    for (text, top) in [(&clock.time, middle - line), (&clock.date, middle)] {
+        scene.push(DrawCommand::Text {
+            text: text.clone(),
+            rect: Rect {
+                y: top,
+                height: line,
+                ..*slot
+            },
+            align: TextAlign::Center,
+            font_family: FONT_FAMILY.to_owned(),
+            size: scale.px(CLOCK_TEXT_DIP),
+            color: TEXT_COLOR,
+        });
+    }
+}
+
+/// How `target` is being touched by the pointer: pressed only while still
+/// hovered (sliding off a pressed target shows it released, since letting
+/// go there won't click it).
+fn state_of(target: Target, hovered: Option<Target>, pressed: Option<Target>) -> ButtonState {
+    if hovered == Some(target) && pressed == Some(target) {
+        ButtonState::Pressed
+    } else if hovered == Some(target) {
+        ButtonState::Hovered
+    } else {
+        ButtonState::Idle
+    }
+}
+
 /// How the pointer is interacting with one button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ButtonState {
@@ -254,16 +548,23 @@ enum ButtonState {
     Pressed,
 }
 
-/// What the bar looks like: background, hint box, then each button.
+/// What the bar looks like: background, hint box, each button, the tray
+/// icons, the clock.
 #[must_use]
 pub fn bar_scene(
     width: u32,
     height: u32,
     scale: Scale,
-    buttons: &[Button],
-    hovered: Option<usize>,
-    pressed: Option<usize>,
+    content: BarContent<'_>,
+    hovered: Option<Target>,
+    pressed: Option<Target>,
 ) -> Scene {
+    let BarContent {
+        buttons,
+        tray,
+        chevron,
+        clock,
+    } = content;
     let mut scene = Scene::new(width, height);
     let bounds = scene.bounds();
     scene.push(DrawCommand::Clear(BAR_COLOR));
@@ -286,6 +587,7 @@ pub fn bar_scene(
     scene.push(DrawCommand::Text {
         text: HINT_TEXT.to_owned(),
         rect: box_rect,
+        align: TextAlign::Center,
         font_family: FONT_FAMILY.to_owned(),
         size: scale.px(TEXT_SIZE_DIP),
         color: TEXT_COLOR,
@@ -293,17 +595,29 @@ pub fn bar_scene(
 
     let slots = button_slots(width, height, scale, buttons.len());
     for (index, (slot, button)) in slots.iter().zip(buttons).enumerate() {
-        // Sliding off a pressed button shows it released: letting go there
-        // won't click it.
-        let state = if pressed == Some(index) && hovered == Some(index) {
-            ButtonState::Pressed
-        } else if hovered == Some(index) {
-            ButtonState::Hovered
-        } else {
-            ButtonState::Idle
-        };
+        let state = state_of(Target::App(index), hovered, pressed);
         push_button(&mut scene, scale, slot, button, state);
     }
+    let tray_slots = tray_slots(width, height, scale, tray.len());
+    for (index, (slot, button)) in tray_slots.iter().zip(tray).enumerate() {
+        let state = state_of(Target::Tray(index), hovered, pressed);
+        push_tray_button(&mut scene, scale, slot, button, state);
+    }
+    push_chevron(
+        &mut scene,
+        scale,
+        &chevron_slot(width, height, scale, tray.len()),
+        chevron,
+        state_of(Target::Chevron, hovered, pressed),
+    );
+    let clock_state = state_of(Target::Clock, hovered, pressed);
+    push_clock(
+        &mut scene,
+        scale,
+        &clock_slot(width, height, scale),
+        clock,
+        clock_state,
+    );
     scene
 }
 
@@ -321,8 +635,14 @@ pub struct TaskbarWindow {
     scale: Scale,
     /// The buttons, in order.
     buttons: Vec<Button>,
+    /// What the clock shows.
+    clock: ClockText,
+    /// The visible tray icons, in order.
+    tray: Vec<TrayButton>,
+    /// The ^ button for the hidden icons.
+    chevron: Chevron,
     /// Mouse position and press over the bar.
-    pointer: PointerState,
+    pointer: PointerState<Target>,
 }
 
 impl TaskbarWindow {
@@ -346,6 +666,9 @@ impl TaskbarWindow {
             rect,
             scale: Scale::from_dpi(monitor.dpi),
             buttons: Vec::new(),
+            clock: ClockText::default(),
+            tray: Vec::new(),
+            chevron: Chevron::Hidden,
             pointer: PointerState::default(),
         };
         bar.redraw().context("cannot draw the first frame")?;
@@ -393,6 +716,51 @@ impl TaskbarWindow {
         self.redraw()
     }
 
+    /// The bar's place on screen, in pixels (flyouts open next to it).
+    #[must_use]
+    pub fn screen_rect(&self) -> PixelRect {
+        self.rect
+    }
+
+    /// The bar's current DIP-to-pixel scale.
+    #[must_use]
+    pub fn scale(&self) -> Scale {
+        self.scale
+    }
+
+    /// What is under `point` (window pixels), if anything.
+    #[must_use]
+    pub fn target_at(&self, point: Point) -> Option<Target> {
+        let tray = self.tray_slots();
+        hit_target(&self.slots(), self.right_side(&tray), point)
+    }
+
+    /// The ^ button's place on screen, in pixels (the hidden-icons panel
+    /// opens above it); `None` while it isn't shown.
+    #[must_use]
+    pub fn chevron_screen_rect(&self) -> Option<PixelRect> {
+        if self.chevron == Chevron::Hidden {
+            return None;
+        }
+        let slot = chevron_slot(
+            self.rect.width,
+            self.rect.height,
+            self.scale,
+            self.tray.len(),
+        );
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "slots are whole, positive and tiny"
+        )]
+        Some(PixelRect {
+            x: self.rect.x + slot.x as i32,
+            y: self.rect.y + slot.y as i32,
+            width: slot.width as u32,
+            height: slot.height as u32,
+        })
+    }
+
     /// The pixel size app icons should have at the bar's current scaling.
     #[must_use]
     pub fn icon_size_px(&self) -> u32 {
@@ -410,10 +778,80 @@ impl TaskbarWindow {
         }
         // A button held down may now belong to a different app; releasing
         // over it must not click that app.
-        if buttons.len() != self.buttons.len() {
+        if buttons.len() != self.buttons.len()
+            && matches!(self.pointer.pressed(), Some(Target::App(_)))
+        {
             self.pointer.cancel_press();
         }
         self.buttons = buttons;
+        self.redraw()
+    }
+
+    /// The pixel size tray icons should have at the bar's current scaling.
+    #[must_use]
+    pub fn tray_icon_size_px(&self) -> u32 {
+        tray_icon_size_px(self.scale)
+    }
+
+    /// Shows these tray icons, and the ^ button if `has_hidden` (some icons
+    /// are in the hidden panel), redrawing only if something changed.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the bar can't be drawn.
+    pub fn set_tray(&mut self, tray: Vec<TrayButton>, has_hidden: bool) -> anyhow::Result<()> {
+        let chevron = match (has_hidden, self.chevron) {
+            (false, _) => Chevron::Hidden,
+            (true, Chevron::Open) => Chevron::Open,
+            (true, _) => Chevron::Closed,
+        };
+        if tray == self.tray && chevron == self.chevron {
+            return Ok(());
+        }
+        // A tray icon held down may now belong to a different app, and the
+        // ^ button moves with the number of icons.
+        if tray.len() != self.tray.len()
+            && matches!(
+                self.pointer.pressed(),
+                Some(Target::Tray(_) | Target::Chevron)
+            )
+        {
+            self.pointer.cancel_press();
+        }
+        self.tray = tray;
+        self.chevron = chevron;
+        self.redraw()
+    }
+
+    /// Shows the ^ button as open (panel showing) or closed, redrawing only
+    /// if it changed. Does nothing while the button is hidden.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the bar can't be drawn.
+    pub fn set_overflow_open(&mut self, open: bool) -> anyhow::Result<()> {
+        let chevron = match (self.chevron, open) {
+            (Chevron::Hidden, _) => Chevron::Hidden,
+            (_, true) => Chevron::Open,
+            (_, false) => Chevron::Closed,
+        };
+        if chevron == self.chevron {
+            return Ok(());
+        }
+        self.chevron = chevron;
+        self.redraw()
+    }
+
+    /// Shows this clock text, redrawing only if it changed.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the bar can't be drawn.
+    pub fn set_clock(&mut self, clock: ClockText) -> anyhow::Result<()> {
+        if clock == self.clock {
+            return Ok(());
+        }
+        self.clock = clock;
         self.redraw()
     }
 
@@ -435,11 +873,14 @@ impl TaskbarWindow {
     /// Applies a mouse event, redrawing if the hover or press changed.
     /// Returns the click, if this event completed one. A failed redraw is
     /// logged; the click still counts.
-    pub fn handle_pointer(&mut self, event: PointerEvent) -> Option<Click> {
-        let slots = self.slots();
-        let before = (self.hovered(&slots), self.pointer.pressed());
-        let clicked = self.pointer.handle(event, |point| hit_test(&slots, point));
-        if (self.hovered(&slots), self.pointer.pressed()) != before
+    pub fn handle_pointer(&mut self, event: PointerEvent) -> Option<Click<Target>> {
+        let before = (self.hovered(), self.pointer.pressed());
+        let (slots, tray) = (self.slots(), self.tray_slots());
+        let right = self.right_side(&tray);
+        let clicked = self
+            .pointer
+            .handle(event, |point| hit_target(&slots, right, point));
+        if (self.hovered(), self.pointer.pressed()) != before
             && let Err(error) = self.redraw()
         {
             tracing::error!("redrawing the taskbar after a mouse event failed: {error:#}");
@@ -469,22 +910,49 @@ impl TaskbarWindow {
         )
     }
 
-    /// The button under the pointer, if any.
-    fn hovered(&self, slots: &[Rect]) -> Option<usize> {
+    /// The tray icons' columns at the current size.
+    fn tray_slots(&self) -> Vec<Rect> {
+        tray_slots(
+            self.rect.width,
+            self.rect.height,
+            self.scale,
+            self.tray.len(),
+        )
+    }
+
+    /// The clickable areas right of the app buttons, given the tray
+    /// icons' columns.
+    fn right_side<'a>(&self, tray: &'a [Rect]) -> RightSide<'a> {
+        let (width, height) = (self.rect.width, self.rect.height);
+        RightSide {
+            tray,
+            chevron: (self.chevron != Chevron::Hidden)
+                .then(|| chevron_slot(width, height, self.scale, tray.len())),
+            clock: clock_slot(width, height, self.scale),
+        }
+    }
+
+    /// The target under the pointer, if any.
+    fn hovered(&self) -> Option<Target> {
         self.pointer
             .position()
-            .and_then(|point| hit_test(slots, point))
+            .and_then(|point| self.target_at(point))
     }
 
     /// Draws the current scene.
     fn redraw(&mut self) -> anyhow::Result<()> {
-        let slots = self.slots();
+        let content = BarContent {
+            buttons: &self.buttons,
+            tray: &self.tray,
+            chevron: self.chevron,
+            clock: &self.clock,
+        };
         let scene = bar_scene(
             self.rect.width,
             self.rect.height,
             self.scale,
-            &self.buttons,
-            self.hovered(&slots),
+            content,
+            self.hovered(),
             self.pointer.pressed(),
         );
         self.presenter.present(&scene)?;
@@ -515,6 +983,258 @@ mod tests {
             width,
             height,
         }
+    }
+
+    /// The bar's scene with an empty clock, app buttons hovered/pressed by
+    /// number.
+    fn scene(
+        width: u32,
+        height: u32,
+        scale: Scale,
+        buttons: &[Button],
+        hovered: Option<usize>,
+        pressed: Option<usize>,
+    ) -> Scene {
+        let content = BarContent {
+            buttons,
+            tray: &[],
+            chevron: Chevron::Hidden,
+            clock: &ClockText::default(),
+        };
+        bar_scene(
+            width,
+            height,
+            scale,
+            content,
+            hovered.map(Target::App),
+            pressed.map(Target::App),
+        )
+    }
+
+    /// A 1000 × 48 bar at 100% with no app buttons, these tray icons and
+    /// the sample clock.
+    fn scene_with(tray: &[TrayButton], hovered: Option<Target>, pressed: Option<Target>) -> Scene {
+        scene_with_chevron(tray, Chevron::Hidden, hovered, pressed)
+    }
+
+    /// Like [`scene_with`], with the ^ button in state `chevron`.
+    fn scene_with_chevron(
+        tray: &[TrayButton],
+        chevron: Chevron,
+        hovered: Option<Target>,
+        pressed: Option<Target>,
+    ) -> Scene {
+        let content = BarContent {
+            buttons: &[],
+            tray,
+            chevron,
+            clock: &clock_text(),
+        };
+        bar_scene(1000, 48, Scale::from_dpi(96), content, hovered, pressed)
+    }
+
+    /// The right side with these tray columns, the ^ button and the clock
+    /// of a 1000 × 48 bar at 100%.
+    fn right(tray: &[Rect], chevron: Option<Rect>) -> RightSide<'_> {
+        RightSide {
+            tray,
+            chevron,
+            clock: clock_slot(1000, 48, Scale::from_dpi(96)),
+        }
+    }
+
+    #[test]
+    fn chevron_sits_just_left_of_the_tray_icons() {
+        let scale = Scale::from_dpi(96);
+        // Two tray icons start at 854.
+        assert_eq!(
+            chevron_slot(1000, 48, scale, 2),
+            rect(830.0, 0.0, 24.0, 48.0)
+        );
+        // No icons on the bar: right before the 4 px gap to the clock.
+        assert_eq!(
+            chevron_slot(1000, 48, scale, 0),
+            rect(878.0, 0.0, 24.0, 48.0)
+        );
+        let slot = chevron_slot(999, 61, Scale::from_dpi(120), 3);
+        assert_eq!((slot.x.fract(), slot.width.fract()), (0.0, 0.0), "{slot:?}");
+    }
+
+    #[test]
+    fn pointer_over_the_chevron_hits_it_only_while_it_is_shown() {
+        let scale = Scale::from_dpi(96);
+        let tray = tray_slots(1000, 48, scale, 1);
+        let chevron = chevron_slot(1000, 48, scale, 1);
+        let at = Point { x: 860, y: 20 };
+        assert_eq!(
+            hit_target(&[], right(&tray, Some(chevron)), at),
+            Some(Target::Chevron)
+        );
+        assert_eq!(hit_target(&[], right(&tray, None), at), None);
+        assert_eq!(
+            hit_target(&[], right(&tray, Some(chevron)), Point { x: 880, y: 20 }),
+            Some(Target::Tray(0))
+        );
+    }
+
+    #[test]
+    fn chevron_points_up_when_closed_and_down_on_a_highlight_when_open() {
+        let tray = [TrayButton { icon: None }];
+        let glyphs = |scene: &Scene| -> Vec<(String, Rect)> {
+            texts(scene)
+                .into_iter()
+                .filter(|(text, _)| text == CHEVRON_UP || text == CHEVRON_DOWN)
+                .collect()
+        };
+        let hidden = scene_with_chevron(&tray, Chevron::Hidden, None, None);
+        assert!(glyphs(&hidden).is_empty());
+
+        let closed = scene_with_chevron(&tray, Chevron::Closed, None, None);
+        assert_eq!(
+            glyphs(&closed),
+            [(CHEVRON_UP.to_owned(), rect(854.0, 0.0, 24.0, 48.0))]
+        );
+        assert!(shapes(&closed, ACTIVE_BACKGROUND).is_empty());
+
+        let open = scene_with_chevron(&tray, Chevron::Open, None, None);
+        assert_eq!(glyphs(&open)[0].0, CHEVRON_DOWN);
+        assert_eq!(
+            shapes(&open, ACTIVE_BACKGROUND)[0].1,
+            rect(854.0, 4.0, 24.0, 40.0)
+        );
+
+        let hovered = scene_with_chevron(&tray, Chevron::Closed, Some(Target::Chevron), None);
+        assert_eq!(
+            shapes(&hovered, HOVER_BACKGROUND)[0].1,
+            rect(854.0, 4.0, 24.0, 40.0)
+        );
+    }
+
+    fn clock_text() -> ClockText {
+        ClockText {
+            time: "14:35".to_owned(),
+            date: "07/12/2026".to_owned(),
+        }
+    }
+
+    /// Every text command: (text, rect).
+    fn texts(scene: &Scene) -> Vec<(String, Rect)> {
+        scene
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                DrawCommand::Text { text, rect, .. } => Some((text.clone(), *rect)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn clock_column_sits_at_the_right_end_on_whole_pixels() {
+        assert_eq!(
+            clock_slot(1000, 48, Scale::from_dpi(96)),
+            rect(906.0, 0.0, 88.0, 48.0)
+        );
+        let slot = clock_slot(999, 61, Scale::from_dpi(120));
+        for value in [slot.x, slot.width] {
+            assert_eq!(value.fract(), 0.0, "{slot:?}");
+        }
+    }
+
+    #[test]
+    fn clock_shows_the_time_above_the_date_in_its_column() {
+        let scene = scene_with(&[], None, None);
+        let lines = texts(&scene);
+        // Hint text first, then the clock's two lines.
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[1], ("14:35".to_owned(), rect(906.0, 8.0, 88.0, 16.0)));
+        assert_eq!(
+            lines[2],
+            ("07/12/2026".to_owned(), rect(906.0, 24.0, 88.0, 16.0))
+        );
+    }
+
+    #[test]
+    fn hovered_clock_gets_a_highlight_and_pressed_clock_the_pressed_one() {
+        let hovered = scene_with(&[], Some(Target::Clock), None);
+        assert_eq!(
+            shapes(&hovered, HOVER_BACKGROUND)[0].1,
+            rect(906.0, 4.0, 88.0, 40.0)
+        );
+        let pressed = scene_with(&[], Some(Target::Clock), Some(Target::Clock));
+        assert_eq!(shapes(&pressed, PRESSED_BACKGROUND).len(), 1);
+        assert!(shapes(&pressed, HOVER_BACKGROUND).is_empty());
+    }
+
+    #[test]
+    fn pointer_over_the_clock_hits_the_clock_and_buttons_still_hit_buttons() {
+        let scale = Scale::from_dpi(96);
+        let slots = button_slots(1000, 48, scale, 2);
+        let right = right(&[], None);
+        let at = |x, y| Point { x, y };
+        assert_eq!(hit_target(&slots, right, at(950, 20)), Some(Target::Clock));
+        assert_eq!(hit_target(&slots, right, at(460, 20)), Some(Target::App(0)));
+        assert_eq!(hit_target(&slots, right, at(700, 20)), None);
+        assert_eq!(hit_target(&slots, right, at(995, 20)), None);
+    }
+
+    #[test]
+    fn tray_icons_sit_side_by_side_just_left_of_the_clock() {
+        // Clock at 906; 4 px gap; two 24 px columns end at 902.
+        assert_eq!(
+            tray_slots(1000, 48, Scale::from_dpi(96), 2),
+            [rect(854.0, 0.0, 24.0, 48.0), rect(878.0, 0.0, 24.0, 48.0)]
+        );
+        for slot in tray_slots(999, 61, Scale::from_dpi(120), 3) {
+            assert_eq!(slot.x.fract(), 0.0, "{slot:?}");
+            assert_eq!(slot.width.fract(), 0.0, "{slot:?}");
+        }
+    }
+
+    #[test]
+    fn pointer_over_a_tray_icon_hits_it_and_the_gap_hits_nothing() {
+        let scale = Scale::from_dpi(96);
+        let tray = tray_slots(1000, 48, scale, 2);
+        let right = right(&tray, None);
+        let at = |x, y| Point { x, y };
+        assert_eq!(hit_target(&[], right, at(860, 20)), Some(Target::Tray(0)));
+        assert_eq!(hit_target(&[], right, at(901, 47)), Some(Target::Tray(1)));
+        assert_eq!(hit_target(&[], right, at(904, 20)), None);
+        assert_eq!(hit_target(&[], right, at(850, 20)), None);
+    }
+
+    #[test]
+    fn tray_icons_are_drawn_centred_with_a_placeholder_when_missing() {
+        let tray = [
+            TrayButton {
+                icon: Some(icon_pixels()),
+            },
+            TrayButton { icon: None },
+        ];
+        let scene = scene_with(&tray, None, None);
+        assert_eq!(images(&scene)[0].1, rect(858.0, 16.0, 16.0, 16.0));
+        assert_eq!(
+            shapes(&scene, PLACEHOLDER_COLOR),
+            [(
+                shapes(&scene, PLACEHOLDER_COLOR)[0].0,
+                rect(882.0, 16.0, 16.0, 16.0)
+            )]
+        );
+    }
+
+    #[test]
+    fn hovered_and_pressed_tray_icons_get_highlights() {
+        let tray = [TrayButton { icon: None }, TrayButton { icon: None }];
+        let hovered = scene_with(&tray, Some(Target::Tray(1)), None);
+        assert_eq!(
+            shapes(&hovered, HOVER_BACKGROUND)[0].1,
+            rect(878.0, 4.0, 24.0, 40.0)
+        );
+        let pressed = scene_with(&tray, Some(Target::Tray(0)), Some(Target::Tray(0)));
+        assert_eq!(
+            shapes(&pressed, PRESSED_BACKGROUND)[0].1,
+            rect(854.0, 4.0, 24.0, 40.0)
+        );
     }
 
     fn icon_pixels() -> Arc<Pixels> {
@@ -591,7 +1311,7 @@ mod tests {
 
     #[test]
     fn scene_shows_the_exit_hint_inside_a_box_inside_the_bar() {
-        let scene = bar_scene(1920, 48, Scale::from_dpi(96), &[], None, None);
+        let scene = scene(1920, 48, Scale::from_dpi(96), &[], None, None);
         let bounds = scene.bounds();
 
         assert_eq!(scene.commands.first(), Some(&DrawCommand::Clear(BAR_COLOR)));
@@ -608,7 +1328,7 @@ mod tests {
 
     #[test]
     fn hint_text_and_corners_scale_with_dpi() {
-        let scene = bar_scene(2880, 72, Scale::from_dpi(144), &[], None, None);
+        let scene = scene(2880, 72, Scale::from_dpi(144), &[], None, None);
         let Some(DrawCommand::RoundedRect { radius, .. }) = scene.commands.get(1) else {
             panic!("second command should be the rounded box");
         };
@@ -621,7 +1341,7 @@ mod tests {
 
     #[test]
     fn hint_box_sits_at_the_left_and_is_capped_on_wide_screens() {
-        let scene = bar_scene(3840, 48, Scale::from_dpi(96), &[], None, None);
+        let scene = scene(3840, 48, Scale::from_dpi(96), &[], None, None);
         let Some(DrawCommand::RoundedRect { rect, .. }) = scene.commands.get(1) else {
             panic!("second command should be the rounded box");
         };
@@ -664,7 +1384,7 @@ mod tests {
 
     #[test]
     fn icons_are_centred_in_their_slots() {
-        let scene = bar_scene(
+        let scene = scene(
             1000,
             48,
             Scale::from_dpi(96),
@@ -686,7 +1406,7 @@ mod tests {
             active: false,
             running: true,
         };
-        let scene = bar_scene(1000, 48, Scale::from_dpi(96), &[missing], None, None);
+        let scene = scene(1000, 48, Scale::from_dpi(96), &[missing], None, None);
         let squares = shapes(&scene, PLACEHOLDER_COLOR);
         assert_eq!(squares.len(), 1);
         assert_eq!((squares[0].1.width, squares[0].1.height), (24.0, 24.0));
@@ -694,7 +1414,7 @@ mod tests {
 
     #[test]
     fn hovered_button_gets_a_highlight_behind_its_icon() {
-        let scene = bar_scene(
+        let scene = scene(
             1000,
             48,
             Scale::from_dpi(96),
@@ -712,7 +1432,7 @@ mod tests {
 
     #[test]
     fn pressed_button_shows_the_pressed_highlight_instead_of_hover() {
-        let scene = bar_scene(
+        let scene = scene(
             1000,
             48,
             Scale::from_dpi(96),
@@ -726,7 +1446,7 @@ mod tests {
 
     #[test]
     fn pressed_button_looks_released_once_the_pointer_slides_off() {
-        let scene = bar_scene(
+        let scene = scene(
             1000,
             48,
             Scale::from_dpi(96),
@@ -740,7 +1460,7 @@ mod tests {
 
     #[test]
     fn active_app_gets_a_background_and_a_wide_accent_pill() {
-        let scene = bar_scene(
+        let scene = scene(
             1000,
             48,
             Scale::from_dpi(96),
@@ -763,7 +1483,7 @@ mod tests {
 
     #[test]
     fn other_running_apps_get_a_short_grey_dash() {
-        let scene = bar_scene(
+        let scene = scene(
             1000,
             48,
             Scale::from_dpi(96),
@@ -782,7 +1502,7 @@ mod tests {
             running: false,
             ..button(false)
         };
-        let scene = bar_scene(1000, 48, Scale::from_dpi(96), &[pinned], Some(0), None);
+        let scene = scene(1000, 48, Scale::from_dpi(96), &[pinned], Some(0), None);
         assert_eq!(images(&scene).len(), 1);
         assert_eq!(shapes(&scene, HOVER_BACKGROUND).len(), 1);
         assert!(shapes(&scene, RUNNING_INDICATOR_COLOR).is_empty());
@@ -801,12 +1521,15 @@ mod tests {
             button(false),
         ];
         for width in [999, 1000] {
-            let scene = bar_scene(width, 61, Scale::from_dpi(120), &buttons, Some(2), None);
-            // Skip the background, hint box and hint text.
+            let scene = scene(width, 61, Scale::from_dpi(120), &buttons, Some(2), None);
+            // Skip the background, hint box and hint text; the rest are the
+            // buttons and the clock.
             for command in &scene.commands[3..] {
                 let rect = match command {
-                    DrawCommand::Image { rect, .. } | DrawCommand::RoundedRect { rect, .. } => rect,
-                    other => panic!("unexpected command {other:?}"),
+                    DrawCommand::Image { rect, .. }
+                    | DrawCommand::RoundedRect { rect, .. }
+                    | DrawCommand::Text { rect, .. } => rect,
+                    other @ DrawCommand::Clear(_) => panic!("unexpected command {other:?}"),
                 };
                 for value in [rect.x, rect.y, rect.width, rect.height] {
                     assert_eq!(value.fract(), 0.0, "{rect:?}");

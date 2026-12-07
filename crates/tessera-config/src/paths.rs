@@ -90,6 +90,12 @@ impl DataDirs {
         self.config.join(crate::pins::PINS_FILE_NAME)
     }
 
+    /// Path of `tray.toml`, which tray icons sit on the bar or are hidden.
+    #[must_use]
+    pub fn tray_file(&self) -> PathBuf {
+        self.config.join(crate::tray::TRAY_FILE_NAME)
+    }
+
     /// Folder for disposable cached data (icons, app index). Safe to delete.
     #[must_use]
     pub fn cache_dir(&self) -> PathBuf {

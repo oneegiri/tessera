@@ -21,7 +21,7 @@ use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 /// Key codes for [`HotKey::register`], re-exported so callers don't need the
 /// `windows` crate.
-pub use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_F11, VK_F12};
+pub use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_ESCAPE, VK_F11, VK_F12};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, KillTimer, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
     SetTimer, TranslateMessage, WM_APP, WM_HOTKEY, WM_TIMER,
@@ -189,6 +189,9 @@ pub enum LoopEvent {
     /// Explorer made one of its taskbars visible again (requires an active
     /// [`crate::explorer::TaskbarWatch`]).
     ExplorerTaskbarShown,
+    /// An app added, changed or removed a tray icon (requires an active
+    /// [`crate::tray::TrayHost`]).
+    TrayChanged,
 }
 
 /// Lets another thread wake this thread's message loop, which then delivers
@@ -248,6 +251,18 @@ pub enum WindowEvent {
     /// The mouse moved over, left, or pressed/released a button on the
     /// window.
     Pointer(PointerEvent),
+    /// The system clock or time zone changed (user change, time sync,
+    /// daylight saving switch).
+    TimeChanged,
+    /// The user changed the regional formats (time, date, language).
+    RegionalFormatsChanged,
+    /// The PC woke from sleep or hibernation; timers may have been late.
+    Resumed,
+    /// A flyout lost keyboard focus: the user clicked outside it, switched
+    /// windows, or it was hidden.
+    Deactivated,
+    /// A key went down while a flyout had keyboard focus.
+    KeyDown(VIRTUAL_KEY),
 }
 
 /// A mouse button.

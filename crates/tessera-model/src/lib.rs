@@ -11,13 +11,20 @@
 //! - [`click`]: what clicking a button does;
 //! - [`menu`]: what a button's right-click menu offers;
 //! - [`pins`]: pinned apps and how they merge with running ones;
-//! - [`pin_import`]: ordering pins imported from Windows' taskbar.
+//! - [`pin_import`]: ordering pins imported from Windows' taskbar;
+//! - [`calendar`]: dates and the clock flyout's month grid;
+//! - [`tray`]: the notification area's icon list;
+//! - [`tray_placement`]: which tray icons sit on the bar or in the hidden
+//!   panel.
 #![forbid(unsafe_code)]
 
 pub mod app_key;
+pub mod calendar;
 pub mod click;
 pub mod menu;
 pub mod pin_import;
 pub mod pins;
 pub mod tasks;
+pub mod tray;
+pub mod tray_placement;
 pub mod window_filter;

@@ -264,6 +264,7 @@ fn paint_scene(canvas: &mut gfx::Canvas<'_>, scene: &Scene, images: &ImageCache<
             DrawCommand::Text {
                 text,
                 rect,
+                align,
                 font_family,
                 size,
                 color,
@@ -274,6 +275,7 @@ fn paint_scene(canvas: &mut gfx::Canvas<'_>, scene: &Scene, images: &ImageCache<
                     font_family: font_family.clone(),
                     size: *size,
                     color: color.to_rgba(),
+                    align: *align,
                 },
             ),
             DrawCommand::Image { pixels, rect } => {

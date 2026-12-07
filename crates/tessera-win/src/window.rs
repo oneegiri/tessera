@@ -16,13 +16,18 @@ use std::sync::OnceLock;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, IDC_ARROW, LoadCursorW,
-    MA_NOACTIVATE, RegisterClassExW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetWindowPos, ShowWindow,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GetForegroundWindow,
+    GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, LoadCursorW, MA_ACTIVATE, MA_NOACTIVATE,
+    RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetForegroundWindow,
+    SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_ENDSESSION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE,
+    WM_TIMECHANGE, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -40,6 +45,13 @@ pub(crate) const CLASS_NAME: PCWSTR = w!("TesseraSurface");
 /// The `windows` crate only exports it with the `Win32_UI_Controls` feature,
 /// which Tessera doesn't otherwise need.
 const WM_MOUSELEAVE: u32 = 0x02A3;
+
+/// `WM_POWERBROADCAST` codes for "resumed from sleep" (the `windows` crate
+/// only exports them with the `Win32_System_Power` feature). Automatic
+/// resume is always sent; the second one only after user input.
+const PBT_APMRESUMEAUTOMATIC: usize = 0x12;
+/// See [`PBT_APMRESUMEAUTOMATIC`].
+const PBT_APMRESUMESUSPEND: usize = 0x07;
 
 /// Class registration result, cached so the class is registered once per process.
 static CLASS: OnceLock<Result<(), WindowError>> = OnceLock::new();
@@ -177,11 +189,89 @@ impl Window {
         .map_err(WindowError::Move)
     }
 
+    /// Creates a hidden flyout covering `rect` (screen pixels): like
+    /// [`Window::create_surface`] but able to take keyboard focus, for
+    /// panels the user interacts with (calendar, later Start and menus).
+    ///
+    /// A flyout reports [`WindowEvent::Deactivated`] when the user clicks
+    /// outside it or switches to another window, and
+    /// [`WindowEvent::KeyDown`] for keys pressed while it has focus.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WindowError`] if the class or window can't be created.
+    pub fn create_flyout(rect: PixelRect) -> Result<Self, WindowError> {
+        register_class()?;
+        // SAFETY: as in `create_surface`.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                CLASS_NAME,
+                w!("Tessera"),
+                WS_POPUP,
+                rect.x,
+                rect.y,
+                to_i32(rect.width),
+                to_i32(rect.height),
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .map_err(WindowError::Create)?;
+        Ok(Self { hwnd })
+    }
+
     /// Shows the window without activating it.
     pub fn show(&self) {
         // SAFETY: `self.hwnd` is a live window owned by this value. The return
         // value (previous visibility) isn't needed.
         let _ = unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
+    }
+
+    /// Shows the window and gives it keyboard focus (for flyouts). Returns
+    /// the window that had focus before, so it can get it back with
+    /// [`PreviousFocus::restore`].
+    ///
+    /// Windows only lets the process the user last interacted with take
+    /// focus; called right after a click on Tessera's bar, that is Tessera.
+    /// If Windows refuses, the window is still shown (logged).
+    pub fn show_active(&self) -> PreviousFocus {
+        // SAFETY: no arguments; returns the foreground window or null.
+        let previous = unsafe { GetForegroundWindow() };
+        // SAFETY: `self.hwnd` is a live window owned by this value.
+        let _ = unsafe { ShowWindow(self.hwnd, SW_SHOW) };
+        // SAFETY: as above.
+        if !unsafe { SetForegroundWindow(self.hwnd) }.as_bool() {
+            tracing::warn!("Windows refused to give the flyout keyboard focus");
+        }
+        PreviousFocus(previous)
+    }
+
+    /// Hides the window.
+    pub fn hide(&self) {
+        // SAFETY: `self.hwnd` is a live window owned by this value. The return
+        // value (previous visibility) isn't needed.
+        let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+    }
+}
+
+/// The window that had keyboard focus before a flyout took it (see
+/// [`Window::show_active`]).
+#[derive(Debug)]
+pub struct PreviousFocus(HWND);
+
+impl PreviousFocus {
+    /// Gives keyboard focus back to that window. Does nothing if it has
+    /// closed in the meantime or there was none.
+    pub fn restore(self) {
+        if self.0.is_invalid() {
+            return;
+        }
+        // SAFETY: SetForegroundWindow validates the handle; a window that
+        // has closed meanwhile only makes the call fail, which is fine.
+        let _ = unsafe { SetForegroundWindow(self.0) };
     }
 }
 
@@ -321,8 +411,52 @@ unsafe extern "system" fn window_proc(
             );
             LRESULT(0)
         }
-        // Clicking a shell surface must not take focus from the user's app.
-        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_TIMECHANGE => {
+            post_window(window, WindowEvent::TimeChanged);
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            // SAFETY: for WM_SETTINGCHANGE, lParam is null or points to a
+            // NUL-terminated string that stays valid during this message.
+            if unsafe { setting_name_is(lparam, "intl") } {
+                post_window(window, WindowEvent::RegionalFormatsChanged);
+            }
+            // SAFETY: forwarding the unmodified arguments Windows gave us.
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
+        WM_POWERBROADCAST => {
+            if matches!(wparam.0, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND) {
+                post_window(window, WindowEvent::Resumed);
+            }
+            LRESULT(1)
+        }
+        // Clicking a shell surface must not take focus from the user's app;
+        // flyouts (no WS_EX_NOACTIVATE) activate as usual.
+        WM_MOUSEACTIVATE => {
+            // SAFETY: reads a style of the window this procedure serves.
+            let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+            if ex_style & WS_EX_NOACTIVATE.0 as isize != 0 {
+                LRESULT(MA_NOACTIVATE as isize)
+            } else {
+                LRESULT(MA_ACTIVATE as isize)
+            }
+        }
+        WM_ACTIVATE => {
+            // The low word of wParam says whether the window gained or lost
+            // activation.
+            if u32::try_from(wparam.0 & 0xFFFF).unwrap_or(0) == WA_INACTIVE {
+                post_window(window, WindowEvent::Deactivated);
+            }
+            // The default handling gives the window keyboard focus when it
+            // is activated, so key presses reach it.
+            // SAFETY: forwarding the unmodified arguments Windows gave us.
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
+        WM_KEYDOWN => {
+            let key = u16::try_from(wparam.0 & 0xFFFF).unwrap_or(0);
+            post_window(window, WindowEvent::KeyDown(VIRTUAL_KEY(key)));
+            LRESULT(0)
+        }
         // Never block logoff or shutdown.
         WM_QUERYENDSESSION => LRESULT(1),
         WM_ENDSESSION => {
@@ -340,10 +474,28 @@ unsafe extern "system" fn window_proc(
 
 /// Queues a pointer event for `window`.
 fn post_pointer(window: WindowId, event: PointerEvent) {
-    post_event(LoopEvent::Window {
-        window,
-        event: WindowEvent::Pointer(event),
-    });
+    post_window(window, WindowEvent::Pointer(event));
+}
+
+/// Queues a window event for `window`.
+fn post_window(window: WindowId, event: WindowEvent) {
+    post_event(LoopEvent::Window { window, event });
+}
+
+/// Whether a `WM_SETTINGCHANGE` names the setting area `name` (compared
+/// ignoring case).
+///
+/// # Safety
+///
+/// `lparam` must be the `lParam` of a `WM_SETTINGCHANGE` being handled: null
+/// or a NUL-terminated wide string valid for the duration of the call.
+unsafe fn setting_name_is(lparam: LPARAM, name: &str) -> bool {
+    let text = PCWSTR(lparam.0 as *const u16);
+    if text.is_null() {
+        return false;
+    }
+    // SAFETY: guaranteed by the caller.
+    unsafe { text.to_string() }.is_ok_and(|area| area.eq_ignore_ascii_case(name))
 }
 
 /// Reads the client-area position packed into a mouse message's `lParam`:
@@ -374,6 +526,18 @@ mod tests {
     fn oversized_dimensions_saturate_instead_of_wrapping() {
         assert_eq!(to_i32(1920), 1920);
         assert_eq!(to_i32(u32::MAX), i32::MAX);
+    }
+
+    #[test]
+    fn setting_change_names_are_compared_ignoring_case() {
+        let intl: Vec<u16> = "Intl\0".encode_utf16().collect();
+        let lparam = LPARAM(intl.as_ptr() as isize);
+        // SAFETY: `intl` is a live NUL-terminated wide string.
+        assert!(unsafe { setting_name_is(lparam, "intl") });
+        // SAFETY: as above.
+        assert!(!unsafe { setting_name_is(lparam, "Environment") });
+        // SAFETY: null is allowed.
+        assert!(!unsafe { setting_name_is(LPARAM(0), "intl") });
     }
 
     #[test]

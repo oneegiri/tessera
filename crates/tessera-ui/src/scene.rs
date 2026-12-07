@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-pub use tessera_win::gfx::Pixels;
+pub use tessera_win::gfx::{Pixels, TextAlign};
 
 use crate::geometry::Color;
 
@@ -48,12 +48,14 @@ pub enum DrawCommand {
         /// Fill color.
         color: Color,
     },
-    /// Draw a line of text centered in a rectangle.
+    /// Draw a line of text in a rectangle, centered vertically.
     Text {
         /// What to write.
         text: String,
-        /// Where; the text is centered in it.
+        /// Where.
         rect: Rect,
+        /// Horizontal placement in `rect`.
+        align: TextAlign,
         /// Font family name.
         font_family: String,
         /// Font size in pixels.

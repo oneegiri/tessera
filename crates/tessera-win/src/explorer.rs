@@ -28,8 +28,8 @@ use windows::Win32::UI::Shell::{
     ABM_GETSTATE, ABM_SETSTATE, ABS_ALWAYSONTOP, ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CHILDID_SELF, EVENT_OBJECT_SHOW, FindWindowExW, FindWindowW, GetClassNameW,
-    GetWindowThreadProcessId, OBJID_WINDOW, SW_HIDE, SW_SHOWNA, ShowWindowAsync,
+    CHILDID_SELF, EVENT_OBJECT_SHOW, FindWindowExW, GetClassNameW, GetWindowThreadProcessId,
+    OBJID_WINDOW, SW_HIDE, SW_SHOWNA, ShowWindowAsync,
 };
 use windows::core::w;
 
@@ -219,9 +219,33 @@ fn set_taskbars_visible(visible: bool) -> usize {
 }
 
 /// Returns the primary monitor's taskbar window, if Explorer has created it.
+///
+/// Tessera's tray host creates a window of the same class
+/// ([`crate::tray`]), so windows of this process are skipped.
 fn primary_taskbar() -> Option<HWND> {
-    // SAFETY: both arguments are valid static wide strings / null.
-    unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.ok()
+    let own_process = std::process::id();
+    let mut previous: Option<HWND> = None;
+    // Normally one or two windows have this class; the cap guards against
+    // an endless loop if the window list changes while we walk it.
+    for _ in 0..MAX_SECONDARY_TASKBARS {
+        // SAFETY: `previous` is None or a handle returned by the previous
+        // call; the class name is a valid static wide string.
+        let hwnd = unsafe { FindWindowExW(None, previous, w!("Shell_TrayWnd"), None) }.ok()?;
+        previous = Some(hwnd);
+        let mut owner = 0;
+        // SAFETY: `owner` is a live out-parameter; a stale handle yields 0.
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut owner)) };
+        if owner != own_process {
+            return Some(hwnd);
+        }
+    }
+    None
+}
+
+/// Explorer's own `Shell_TrayWnd` window (never Tessera's tray host), for
+/// passing messages on to it.
+pub(crate) fn explorer_tray() -> Option<HWND> {
+    primary_taskbar()
 }
 
 /// Returns all of Explorer's taskbar windows: the primary one first, then one

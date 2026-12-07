@@ -1,43 +1,53 @@
-//! Turns raw mouse events into hover, press and click for a row of buttons.
+//! Turns raw mouse events into hover, press and click for the bar's
+//! clickable targets (app buttons, the clock).
 //!
 //! A click counts only when a mouse button goes down and comes back up over
-//! the same taskbar button, as on Windows' own taskbar: pressing a button and
-//! then sliding off it cancels the click. The same rule applies to the left
+//! the same target, as on Windows' own taskbar: pressing a button and then
+//! sliding off it cancels the click. The same rule applies to the left
 //! button (activate) and the right button (menu); releasing a different
-//! mouse button than the one pressed clicks nothing. Which taskbar button
-//! lies under a position is asked through a `hit` function, so these rules
-//! don't depend on layout.
+//! mouse button than the one pressed clicks nothing. Which target lies
+//! under a position is asked through a `hit` function, so these rules don't
+//! depend on layout.
 
 use tessera_win::message_loop::{MouseButton, Point, PointerEvent};
 
-/// A completed click.
+/// A completed click on target `T` (e.g. an app button or the clock).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Click {
-    /// Which taskbar button was clicked.
-    pub index: usize,
+pub struct Click<T> {
+    /// What was clicked.
+    pub target: T,
     /// With which mouse button.
     pub mouse: MouseButton,
     /// Where the mouse button came up, in window pixels (menus open here).
     pub at: Point,
 }
 
-/// Where the pointer is and which button it is holding down.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct PointerState {
+/// Where the pointer is and which target it is holding down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PointerState<T> {
     /// Last known position over the bar; `None` when the pointer is elsewhere.
     position: Option<Point>,
-    /// The taskbar button a mouse button went down on (and which mouse
-    /// button), until it comes up.
-    pressed: Option<(usize, MouseButton)>,
+    /// The target a mouse button went down on (and which mouse button),
+    /// until it comes up.
+    pressed: Option<(T, MouseButton)>,
 }
 
-impl PointerState {
+impl<T> Default for PointerState<T> {
+    fn default() -> Self {
+        Self {
+            position: None,
+            pressed: None,
+        }
+    }
+}
+
+impl<T: Copy + PartialEq> PointerState<T> {
     /// Applies one mouse event. Returns the click, if this event completed one.
     pub fn handle(
         &mut self,
         event: PointerEvent,
-        hit: impl Fn(Point) -> Option<usize>,
-    ) -> Option<Click> {
+        hit: impl Fn(Point) -> Option<T>,
+    ) -> Option<Click<T>> {
         match event {
             PointerEvent::Move(point) => {
                 self.position = Some(point);
@@ -49,14 +59,14 @@ impl PointerState {
             }
             PointerEvent::Press(point, mouse) => {
                 self.position = Some(point);
-                self.pressed = hit(point).map(|index| (index, mouse));
+                self.pressed = hit(point).map(|target| (target, mouse));
                 None
             }
             PointerEvent::Release(point, mouse) => {
                 self.position = Some(point);
-                let (index, pressed_with) = self.pressed.take()?;
-                (pressed_with == mouse && hit(point) == Some(index)).then_some(Click {
-                    index,
+                let (target, pressed_with) = self.pressed.take()?;
+                (pressed_with == mouse && hit(point) == Some(target)).then_some(Click {
+                    target,
                     mouse,
                     at: point,
                 })
@@ -69,9 +79,9 @@ impl PointerState {
         self.position
     }
 
-    /// The taskbar button being held down, if any.
-    pub fn pressed(&self) -> Option<usize> {
-        self.pressed.map(|(index, _)| index)
+    /// The target being held down, if any.
+    pub fn pressed(&self) -> Option<T> {
+        self.pressed.map(|(target, _)| target)
     }
 
     /// Forgets the button being held down (e.g. the buttons changed under
@@ -104,9 +114,9 @@ mod tests {
         PointerEvent::Release(at(x), MouseButton::Left)
     }
 
-    fn click(index: usize, mouse: MouseButton, x: i32) -> Option<Click> {
+    fn click(target: usize, mouse: MouseButton, x: i32) -> Option<Click<usize>> {
         Some(Click {
-            index,
+            target,
             mouse,
             at: at(x),
         })

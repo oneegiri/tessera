@@ -37,7 +37,8 @@ use windows::Win32::Graphics::DirectComposition::{
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWriteCreateFactory, IDWriteFactory,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWriteCreateFactory,
+    IDWriteFactory,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -129,6 +130,18 @@ pub struct TextStyle {
     pub size: f32,
     /// Text color.
     pub color: Rgba,
+    /// Horizontal placement in the rectangle (always centered vertically).
+    pub align: TextAlign,
+}
+
+/// Horizontal placement of text in its rectangle.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TextAlign {
+    /// Centered.
+    #[default]
+    Center,
+    /// Against the leading edge (the left, in left-to-right languages).
+    Leading,
 }
 
 /// An image as plain pixels in memory: 32-bit BGRA with premultiplied alpha
@@ -495,7 +508,8 @@ impl Canvas<'_> {
         }
     }
 
-    /// Draws `text` centered in `rect`.
+    /// Draws `text` in `rect`: centered vertically, placed horizontally as
+    /// `style.align` says.
     pub fn draw_text(&mut self, text: &str, rect: RectF, style: &TextStyle) {
         if let Err(error) = self.try_draw_text(text, rect, style) {
             self.remember(error);
@@ -524,7 +538,10 @@ impl Canvas<'_> {
         }?;
         // SAFETY: `format` is a live text format created above.
         unsafe {
-            format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            format.SetTextAlignment(match style.align {
+                TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+                TextAlign::Leading => DWRITE_TEXT_ALIGNMENT_LEADING,
+            })?;
             format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
         }
         let color = D2D1_COLOR_F::from(style.color);

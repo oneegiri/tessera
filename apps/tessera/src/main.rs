@@ -37,23 +37,29 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
-use taskbar::bar::TaskbarWindow;
+use taskbar::bar::{Target, TaskbarWindow};
+use taskbar::calendar::CalendarFlyout;
+use taskbar::clock::Clock;
 use taskbar::icons::IconWorker;
 use taskbar::launcher::Launcher;
+use taskbar::overflow::OverflowFlyout;
 use taskbar::pins::PinSaver;
-use taskbar::pointer::Click;
 use taskbar::tracker::{LiveWindows, WindowSystem};
+use taskbar::tray::{TrayPlace, TrayPointer, TrayView};
 use taskbar::{Helpers, TaskbarApps};
 use tessera_config::config::Config;
 use tessera_config::logging::{self, Process};
 use tessera_config::paths::DataDirs;
 use tessera_win::com::ComApartment;
 use tessera_win::instance::{self, InstanceError, SingleInstance};
+use tessera_win::menu::ScreenPoint;
 use tessera_win::message_loop::{
-    self, Flow, HotKey, LoopEvent, LoopWaker, Modifiers, MouseButton, Timer, VIRTUAL_KEY, VK_F11,
-    VK_F12, WindowEvent,
+    self, Flow, HotKey, LoopEvent, LoopWaker, Modifiers, MouseButton, Point, PointerEvent, Timer,
+    VIRTUAL_KEY, VK_ESCAPE, VK_F11, VK_F12, WindowEvent,
 };
+use tessera_win::monitor::PixelRect;
 use tessera_win::shellhook::ShellHook;
+use tessera_win::tray::TrayHost;
 
 /// Id of the debug hotkey that simulates a graphics device loss.
 const DEVICE_LOSS_HOTKEY_ID: i32 = 2;
@@ -228,6 +234,18 @@ fn run_shell(
     let _shell_hook = ShellHook::start()
         .inspect_err(|error| tracing::warn!("live window updates unavailable: {error:#}"))
         .ok();
+    // Without the tray host, apps' tray icons stay with Explorer's hidden
+    // taskbar (nothing is lost, they just aren't shown).
+    let tray = start_tray(config.adapters.tray_host, bar.screen_rect());
+    // Where each icon goes (bar or hidden panel): small files and registry
+    // values, read once.
+    let placement = if tray.is_some() {
+        taskbar::tray::load_placement(&dirs.tray_file(), config.adapters.tray_promoted)
+    } else {
+        tessera_model::tray_placement::PlacementSettings::default()
+    };
+    let mut tray_view = TrayView::new(bar.tray_icon_size_px(), placement);
+    let mut overflow = OverflowFlyout::default();
     // Without the icon thread, buttons keep grey placeholder squares.
     let icon_worker = IconWorker::start(LoopWaker::current())
         .inspect_err(|error| tracing::warn!("app icons unavailable: {error:#}"))
@@ -257,80 +275,197 @@ fn run_shell(
     };
     let mut apps = TaskbarApps::new(LiveWindows, pins.pins, bar.icon_size_px(), helpers);
     show_buttons(&mut bar, &apps);
+    let mut clock = Clock::new(config.clock.show_seconds);
+    show_clock(&mut bar, &mut clock);
+    let mut calendar = CalendarFlyout::default();
 
-    message_loop::run(|event| match event {
-        LoopEvent::Shell(shell_event) => {
-            if apps.handle_shell(shell_event) {
-                show_buttons(&mut bar, &apps);
-            }
-            Flow::Continue
-        }
-        LoopEvent::Wake => {
-            if apps.collect_icons() {
-                show_buttons(&mut bar, &apps);
-            }
-            Flow::Continue
-        }
-        LoopEvent::ExplorerTaskbarShown => {
-            hidden.hide_again();
-            Flow::Continue
-        }
-        LoopEvent::HotKey(EMERGENCY_HOTKEY_ID) => {
-            tracing::info!("emergency hotkey pressed");
-            Flow::Exit
-        }
-        LoopEvent::HotKey(DEVICE_LOSS_HOTKEY_ID) => {
-            if let Err(error) = bar.simulate_device_loss() {
-                tracing::error!("redrawing after simulated device loss failed: {error:#}");
-            }
-            Flow::Continue
-        }
-        LoopEvent::Timer(id) if crash_timer.as_ref().is_some_and(|timer| timer.id() == id) => {
-            crash_on_purpose()
-        }
-        LoopEvent::Window { window, event } if window == bar_window => {
-            match event {
-                WindowEvent::DpiChanged(_)
-                | WindowEvent::DisplayChanged
-                | WindowEvent::AppBarPositionChanged => {
-                    // A failed relayout leaves the old bar in place; never exit for it.
-                    if let Err(error) = bar.relayout() {
-                        tracing::error!("updating the bar's position failed: {error:#}");
-                    }
-                    // New scaling: icons are fetched again at the new size.
-                    if apps.set_icon_size(bar.icon_size_px()) {
-                        show_buttons(&mut bar, &apps);
-                    }
+    message_loop::run(|event| {
+        let flow = match event {
+            LoopEvent::Shell(shell_event) => {
+                if apps.handle_shell(shell_event) {
+                    show_buttons(&mut bar, &apps);
                 }
-                // Hiding the bar for fullscreen apps comes with the real taskbar.
-                WindowEvent::FullscreenApp(active) => {
-                    tracing::info!(active, "fullscreen app state changed");
+                Flow::Continue
+            }
+            LoopEvent::Wake => {
+                if apps.collect_icons() {
+                    show_buttons(&mut bar, &apps);
                 }
-                WindowEvent::Pointer(pointer) => {
-                    // The bar's look follows from the window events that the
-                    // action triggers (activation, minimize), not from the click.
-                    match bar.handle_pointer(pointer) {
-                        Some(click) if click.mouse == MouseButton::Left => {
-                            apps.click(click.index);
+                Flow::Continue
+            }
+            LoopEvent::ExplorerTaskbarShown => {
+                hidden.hide_again();
+                // Showing its taskbar also puts Explorer's tray window in front;
+                // apps must keep finding Tessera's.
+                if let Some(tray) = &tray {
+                    tray.bring_to_front();
+                }
+                Flow::Continue
+            }
+            LoopEvent::TrayChanged => {
+                show_tray(&mut bar, &mut tray_view, tray.as_ref(), &mut overflow);
+                Flow::Continue
+            }
+            LoopEvent::HotKey(EMERGENCY_HOTKEY_ID) => {
+                tracing::info!("emergency hotkey pressed");
+                Flow::Exit
+            }
+            LoopEvent::HotKey(DEVICE_LOSS_HOTKEY_ID) => {
+                if let Err(error) = bar.simulate_device_loss() {
+                    tracing::error!("redrawing after simulated device loss failed: {error:#}");
+                }
+                Flow::Continue
+            }
+            LoopEvent::Timer(id) if crash_timer.as_ref().is_some_and(|timer| timer.id() == id) => {
+                crash_on_purpose()
+            }
+            LoopEvent::Timer(id) if clock.owns_timer(id) => {
+                show_clock(&mut bar, &mut clock);
+                Flow::Continue
+            }
+            LoopEvent::Window { window, event } if window == bar_window => {
+                match event {
+                    WindowEvent::DpiChanged(_)
+                    | WindowEvent::DisplayChanged
+                    | WindowEvent::AppBarPositionChanged => {
+                        // The flyouts were placed for the old bar.
+                        calendar.close(false);
+                        overflow.close(false);
+                        // A failed relayout leaves the old bar in place; never exit for it.
+                        if let Err(error) = bar.relayout() {
+                            tracing::error!("updating the bar's position failed: {error:#}");
                         }
-                        Some(click) => {
-                            let pins_changed = show_button_menu(&bar, &mut apps, click);
-                            // Worker wake-ups sent while the menu was open
-                            // were lost (see `tessera_win::menu`).
-                            let icons_changed = apps.collect_icons();
-                            if pins_changed || icons_changed {
-                                show_buttons(&mut bar, &apps);
+                        // New scaling: icons are fetched again at the new size.
+                        if apps.set_icon_size(bar.icon_size_px()) {
+                            show_buttons(&mut bar, &apps);
+                        }
+                        if tray_view.set_size(bar.tray_icon_size_px()) {
+                            show_tray(&mut bar, &mut tray_view, tray.as_ref(), &mut overflow);
+                        }
+                    }
+                    WindowEvent::TimeChanged
+                    | WindowEvent::RegionalFormatsChanged
+                    | WindowEvent::Resumed => {
+                        tracing::info!(?event, "refreshing the clock");
+                        show_clock(&mut bar, &mut clock);
+                    }
+                    // Hiding the bar for fullscreen apps comes with the real taskbar.
+                    WindowEvent::FullscreenApp(active) => {
+                        tracing::info!(active, "fullscreen app state changed");
+                    }
+                    // Only flyouts take focus and receive these.
+                    WindowEvent::Deactivated | WindowEvent::KeyDown(_) => {}
+                    WindowEvent::Pointer(pointer) => {
+                        // The bar never takes focus, so pressing it doesn't
+                        // deactivate a flyout: close them here (the clock's and
+                        // the ^ button's own clicks toggle theirs instead).
+                        if let PointerEvent::Press(point, _) = pointer {
+                            let target = bar.target_at(point);
+                            if target != Some(Target::Clock) {
+                                calendar.close(true);
+                            }
+                            if target != Some(Target::Chevron) {
+                                overflow.close(true);
                             }
                         }
-                        None => {}
+                        // Tray apps hear about moves and presses too, not just
+                        // clicks (double-clicks and their own pop-ups need them).
+                        tray_mouse_before_bar(
+                            &mut bar,
+                            &mut tray_view,
+                            tray.as_ref(),
+                            &mut overflow,
+                            pointer,
+                        );
+                        // The bar's look follows from the window events that the
+                        // action triggers (activation, minimize), not from the click.
+                        if let Some(click) = bar.handle_pointer(pointer) {
+                            match (click.target, click.mouse) {
+                                (Target::App(index), MouseButton::Left) => {
+                                    apps.click(index);
+                                }
+                                (Target::App(index), MouseButton::Right) => {
+                                    let pins_changed =
+                                        show_button_menu(&bar, &mut apps, index, click.at);
+                                    // Worker wake-ups and clock ticks sent while the
+                                    // menu was open were lost (see `tessera_win::menu`).
+                                    let icons_changed = apps.collect_icons();
+                                    if pins_changed || icons_changed {
+                                        show_buttons(&mut bar, &apps);
+                                    }
+                                    show_clock(&mut bar, &mut clock);
+                                }
+                                (Target::Clock, MouseButton::Left) => {
+                                    toggle_calendar(&mut calendar, &bar);
+                                }
+                                (Target::Clock, MouseButton::Right) => {}
+                                (Target::Tray(index), mouse) => {
+                                    let at = to_screen(&bar, click.at);
+                                    tray_view.pointer(
+                                        TrayPlace::Bar,
+                                        index,
+                                        TrayPointer::Click(mouse),
+                                        at,
+                                    );
+                                }
+                                // The press already closed the calendar.
+                                (Target::Chevron, MouseButton::Left) => {
+                                    toggle_overflow(&mut overflow, &bar);
+                                }
+                                (Target::Chevron, MouseButton::Right) => {}
+                            }
+                        }
                     }
                 }
+                Flow::Continue
             }
-            Flow::Continue
+            LoopEvent::Window { window, event } if overflow.window_id() == Some(window) => {
+                match event {
+                    // The user clicked outside it (or into what an icon opened)
+                    // or switched windows: focus stays where they put it.
+                    WindowEvent::Deactivated
+                    | WindowEvent::DpiChanged(_)
+                    | WindowEvent::DisplayChanged => overflow.close(false),
+                    WindowEvent::KeyDown(key) if key == VK_ESCAPE => overflow.close(true),
+                    WindowEvent::Pointer(pointer) => {
+                        overflow_pointer(
+                            &mut bar,
+                            &mut tray_view,
+                            tray.as_ref(),
+                            &mut overflow,
+                            pointer,
+                        );
+                    }
+                    _ => {}
+                }
+                Flow::Continue
+            }
+            LoopEvent::Window { window, event } if calendar.window_id() == Some(window) => {
+                match event {
+                    // The user clicked outside it or switched windows: focus
+                    // stays where they put it.
+                    WindowEvent::Deactivated
+                    | WindowEvent::DpiChanged(_)
+                    | WindowEvent::DisplayChanged => calendar.close(false),
+                    WindowEvent::KeyDown(key) if key == VK_ESCAPE => calendar.close(true),
+                    WindowEvent::Pointer(pointer) => calendar.handle_pointer(pointer),
+                    // The clock refreshes from the bar's copy of these.
+                    _ => {}
+                }
+                Flow::Continue
+            }
+            _ => Flow::Continue,
+        };
+        // Any event may have opened or closed the hidden-icons panel.
+        if let Err(error) = bar.set_overflow_open(overflow.is_open()) {
+            tracing::error!("drawing the ^ button failed: {error:#}");
         }
-        _ => Flow::Continue,
+        flow
     })?;
 
+    // Tray requests go straight to Explorer again (it already has every
+    // icon, since each request was passed on to it).
+    drop(tray);
     // Give back the reserved screen space before handing the taskbar back.
     drop(bar);
     hidden.restore().context("cannot restore the taskbar")
@@ -348,6 +483,151 @@ fn load_config(dirs: &DataDirs, safe_mode: bool) -> Config {
     config
 }
 
+/// Starts receiving the apps' tray icons, unless the `tray_host` adapter is
+/// switched off. A failure is logged; the shell runs on without tray icons.
+fn start_tray(enabled: bool, bar: PixelRect) -> Option<TrayHost> {
+    if !enabled {
+        tracing::info!("tray host switched off; tray icons stay with Explorer");
+        return None;
+    }
+    TrayHost::start(bar)
+        .inspect_err(|error| tracing::warn!("tray icons unavailable: {error:#}"))
+        .ok()
+}
+
+/// Shows the current tray icons on the bar and in the hidden-icons panel
+/// (none without a tray host). A drawing failure is logged; the bar keeps
+/// its previous frame.
+fn show_tray(
+    bar: &mut TaskbarWindow,
+    view: &mut TrayView,
+    tray: Option<&TrayHost>,
+    overflow: &mut OverflowFlyout,
+) {
+    let Some(tray) = tray else {
+        return;
+    };
+    let lists = view.refresh(tray);
+    let has_hidden = !lists.overflow.is_empty();
+    if let Err(error) = bar.set_tray(lists.bar, has_hidden) {
+        tracing::error!("drawing the tray icons failed: {error:#}");
+    }
+    // The ^ button moves when icons come and go on the bar.
+    overflow.set_icons(lists.overflow, bar.chevron_screen_rect());
+}
+
+/// What a move or press means for a tray icon's app; `None` for releases
+/// and leaving (clicks are reported separately).
+fn early_tray_pointer(pointer: PointerEvent) -> Option<(Point, TrayPointer)> {
+    match pointer {
+        PointerEvent::Move(point) => Some((point, TrayPointer::Move)),
+        PointerEvent::Press(point, mouse) => Some((point, TrayPointer::Press(mouse))),
+        PointerEvent::Release(..) | PointerEvent::Leave => None,
+    }
+}
+
+/// Passes pointer moves and presses over a tray icon on the bar on to its
+/// app. A press first drops icons of apps that quit without removing them;
+/// if that changed the icons, the press is not passed on (it may have
+/// landed on a different icon than the one now under the pointer).
+fn tray_mouse_before_bar(
+    bar: &mut TaskbarWindow,
+    view: &mut TrayView,
+    tray: Option<&TrayHost>,
+    overflow: &mut OverflowFlyout,
+    pointer: PointerEvent,
+) {
+    let Some(host) = tray else {
+        return;
+    };
+    let Some((point, event)) = early_tray_pointer(pointer) else {
+        return;
+    };
+    let Some(Target::Tray(index)) = bar.target_at(point) else {
+        return;
+    };
+    if matches!(event, TrayPointer::Press(_)) && host.remove_dead() {
+        show_tray(bar, view, tray, overflow);
+        return;
+    }
+    view.pointer(TrayPlace::Bar, index, event, to_screen(bar, point));
+}
+
+/// Handles the mouse over the hidden-icons panel: moves, presses and clicks
+/// on an icon are passed on to its app, with the same check for apps that
+/// quit as on the bar.
+fn overflow_pointer(
+    bar: &mut TaskbarWindow,
+    view: &mut TrayView,
+    tray: Option<&TrayHost>,
+    overflow: &mut OverflowFlyout,
+    pointer: PointerEvent,
+) {
+    let Some(host) = tray else {
+        return;
+    };
+    if let Some((point, event)) = early_tray_pointer(pointer)
+        && let Some(index) = overflow.target_at(point)
+    {
+        if matches!(event, TrayPointer::Press(_)) && host.remove_dead() {
+            show_tray(bar, view, tray, overflow);
+            return;
+        }
+        view.pointer(TrayPlace::Overflow, index, event, overflow.to_screen(point));
+    }
+    if let Some(click) = overflow.handle_pointer(pointer) {
+        let at = overflow.to_screen(click.at);
+        view.pointer(
+            TrayPlace::Overflow,
+            click.target,
+            TrayPointer::Click(click.mouse),
+            at,
+        );
+    }
+}
+
+/// Opens the hidden-icons panel above the ^ button, or closes it (giving
+/// focus back) if it is open. A panel that can't open is logged.
+fn toggle_overflow(overflow: &mut OverflowFlyout, bar: &TaskbarWindow) {
+    if overflow.is_open() {
+        overflow.close(true);
+        return;
+    }
+    let Some(anchor) = bar.chevron_screen_rect() else {
+        return;
+    };
+    if let Err(error) = overflow.open(bar.screen_rect(), anchor, bar.scale()) {
+        tracing::error!("cannot open the hidden icons: {error:#}");
+    }
+}
+
+/// A position on the bar (window pixels) as a screen position.
+fn to_screen(bar: &TaskbarWindow, point: Point) -> ScreenPoint {
+    let rect = bar.screen_rect();
+    ScreenPoint {
+        x: rect.x + point.x,
+        y: rect.y + point.y,
+    }
+}
+
+/// Reads the time, shows it and aims the clock's timer at the next change.
+/// A drawing failure is logged; the bar keeps its previous frame.
+fn show_clock(bar: &mut TaskbarWindow, clock: &mut Clock) {
+    if let Err(error) = bar.set_clock(clock.tick()) {
+        tracing::error!("drawing the clock failed: {error:#}");
+    }
+}
+
+/// Opens the calendar above the bar's clock, or closes it (giving focus
+/// back) if it is open. A calendar that can't open is logged.
+fn toggle_calendar(calendar: &mut CalendarFlyout, bar: &TaskbarWindow) {
+    if calendar.is_open() {
+        calendar.close(true);
+    } else if let Err(error) = calendar.open(bar.screen_rect(), bar.scale()) {
+        tracing::error!("cannot open the calendar: {error:#}");
+    }
+}
+
 /// Shows the pinned and running apps' buttons on the bar. A drawing failure
 /// is logged; the bar keeps its previous frame.
 fn show_buttons<S: WindowSystem>(bar: &mut TaskbarWindow, apps: &TaskbarApps<S>) {
@@ -356,26 +636,28 @@ fn show_buttons<S: WindowSystem>(bar: &mut TaskbarWindow, apps: &TaskbarApps<S>)
     }
 }
 
-/// Shows the right-click menu of the clicked button and carries out the
-/// chosen entry. The buttons can't change while the menu is open (window
-/// events wait until it closes), so the index still means the same app.
-/// Returns whether the buttons changed (pinned or unpinned).
+/// Shows the right-click menu of button `index` at `at` (where the click
+/// ended) and carries out the chosen entry. The buttons can't change while
+/// the menu is open (window events wait until it closes), so the index
+/// still means the same app. Returns whether the buttons changed (pinned or
+/// unpinned).
 fn show_button_menu<S: WindowSystem>(
     bar: &TaskbarWindow,
     apps: &mut TaskbarApps<S>,
-    click: Click,
+    index: usize,
+    at: Point,
 ) -> bool {
-    let Some(menu) = apps.menu(click.index) else {
+    let Some(menu) = apps.menu(index) else {
         return false;
     };
     let chosen = bar
-        .show_menu(&menu.entries(), click.at)
+        .show_menu(&menu.entries(), at)
         .and_then(|id| menu.item_for(id));
     let Some(item) = chosen else {
         return false;
     };
-    tracing::info!(button = click.index, ?item, "menu entry chosen");
-    apps.run_menu(click.index, item)
+    tracing::info!(button = index, ?item, "menu entry chosen");
+    apps.run_menu(index, item)
 }
 
 /// Releases the bar's screen space and restores the taskbar when Windows

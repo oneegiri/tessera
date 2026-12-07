@@ -11,17 +11,27 @@
 //! - [`icons`]: fetches and caches each app's icon (and name) off the UI
 //!   thread.
 //! - [`menu`]: the right-click menu's entries.
+//! - [`clock`]: the clock's text and timer; [`calendar`]: the flyout it
+//!   opens.
+//! - [`tray`]: the apps' tray icons, split between the bar and
+//!   [`overflow`], the hidden-icons panel behind the ^ button.
+//! - [`flyout`]: the window and panel look shared by the flyouts.
 //! - [`TaskbarApps`] ties them together for the UI thread: the buttons are
 //!   the pins merged with the running apps (`tessera_model::pins::merge`).
 
 pub mod bar;
+pub mod calendar;
+pub mod clock;
+pub mod flyout;
 pub mod icons;
 pub mod import;
 pub mod launcher;
 pub mod menu;
+pub mod overflow;
 pub mod pins;
 pub mod pointer;
 pub mod tracker;
+pub mod tray;
 
 use std::sync::Arc;
 

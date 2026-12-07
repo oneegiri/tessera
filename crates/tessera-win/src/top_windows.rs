@@ -313,6 +313,12 @@ fn is_frame_host(path: &str) -> bool {
         .is_some_and(|name| name.eq_ignore_ascii_case(FRAME_HOST_EXE))
 }
 
+/// Full path of the executable of the process owning `hwnd`, if Windows
+/// tells (the window still exists and the process isn't protected).
+pub(crate) fn program_of(hwnd: HWND) -> Option<String> {
+    Process::open(process_id(hwnd)?)?.path()
+}
+
 /// The process owning `hwnd`.
 fn process_id(hwnd: HWND) -> Option<u32> {
     let mut pid = 0;
