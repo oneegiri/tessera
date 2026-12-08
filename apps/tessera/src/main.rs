@@ -44,12 +44,16 @@ use taskbar::icons::IconWorker;
 use taskbar::launcher::Launcher;
 use taskbar::overflow::OverflowFlyout;
 use taskbar::pins::PinSaver;
+use taskbar::saver::FileSaver;
+use taskbar::tooltip::{HoverSpot, Screen, TrayTooltip};
 use taskbar::tracker::{LiveWindows, WindowSystem};
-use taskbar::tray::{TrayPlace, TrayPointer, TrayView};
+use taskbar::tray::{LoadedPlacement, TrayPlace, TrayPointer, TrayView, icon_rects};
+use taskbar::tray_drag::{ESCAPE_HOTKEY_ID, Handled, Parts, TrayDrag};
 use taskbar::{Helpers, TaskbarApps};
 use tessera_config::config::Config;
 use tessera_config::logging::{self, Process};
 use tessera_config::paths::DataDirs;
+use tessera_config::tray::TrayFile;
 use tessera_win::com::ComApartment;
 use tessera_win::instance::{self, InstanceError, SingleInstance};
 use tessera_win::menu::ScreenPoint;
@@ -242,10 +246,21 @@ fn run_shell(
     let placement = if tray.is_some() {
         taskbar::tray::load_placement(&dirs.tray_file(), config.adapters.tray_promoted)
     } else {
-        tessera_model::tray_placement::PlacementSettings::default()
+        LoadedPlacement::default()
     };
-    let mut tray_view = TrayView::new(bar.tray_icon_size_px(), placement);
+    // A damaged tray.toml is never overwritten; moved icons then stay
+    // where they were put until exit.
+    let tray_saver = if tray.is_some() && placement.can_save {
+        FileSaver::<TrayFile>::start(dirs.tray_file())
+            .inspect_err(|error| tracing::warn!("saving tray icon places unavailable: {error:#}"))
+            .ok()
+    } else {
+        None
+    };
+    let mut tray_view = TrayView::new(bar.tray_icon_size_px(), placement, tray_saver);
     let mut overflow = OverflowFlyout::default();
+    let mut tray_drag = TrayDrag::default();
+    let mut tooltip = TrayTooltip::default();
     // Without the icon thread, buttons keep grey placeholder squares.
     let icon_worker = IconWorker::start(LoopWaker::current())
         .inspect_err(|error| tracing::warn!("app icons unavailable: {error:#}"))
@@ -304,6 +319,20 @@ fn run_shell(
             }
             LoopEvent::TrayChanged => {
                 show_tray(&mut bar, &mut tray_view, tray.as_ref(), &mut overflow);
+                tray_drag.icons_changed(&mut Parts {
+                    bar: &mut bar,
+                    view: &mut tray_view,
+                    overflow: &mut overflow,
+                });
+                tooltip.icons_changed(&tray_view, tooltip_screen(&bar));
+                Flow::Continue
+            }
+            LoopEvent::HotKey(ESCAPE_HOTKEY_ID) => {
+                tray_drag.escape(&mut Parts {
+                    bar: &mut bar,
+                    view: &mut tray_view,
+                    overflow: &mut overflow,
+                });
                 Flow::Continue
             }
             LoopEvent::HotKey(EMERGENCY_HOTKEY_ID) => {
@@ -328,12 +357,22 @@ fn run_shell(
                     WindowEvent::DpiChanged(_)
                     | WindowEvent::DisplayChanged
                     | WindowEvent::AppBarPositionChanged => {
-                        // The flyouts were placed for the old bar.
+                        // A drag, the tooltip and the flyouts were placed for
+                        // the old bar.
+                        tooltip.hide(&tray_view);
+                        tray_drag.cancel(&mut Parts {
+                            bar: &mut bar,
+                            view: &mut tray_view,
+                            overflow: &mut overflow,
+                        });
                         calendar.close(false);
                         overflow.close(false);
                         // A failed relayout leaves the old bar in place; never exit for it.
                         if let Err(error) = bar.relayout() {
                             tracing::error!("updating the bar's position failed: {error:#}");
+                        }
+                        if let Some(host) = &tray {
+                            host.set_rect(bar.screen_rect());
                         }
                         // New scaling: icons are fetched again at the new size.
                         if apps.set_icon_size(bar.icon_size_px()) {
@@ -355,64 +394,91 @@ fn run_shell(
                     }
                     // Only flyouts take focus and receive these.
                     WindowEvent::Deactivated | WindowEvent::KeyDown(_) => {}
+                    WindowEvent::CaptureLost => tray_drag.capture_lost(&mut Parts {
+                        bar: &mut bar,
+                        view: &mut tray_view,
+                        overflow: &mut overflow,
+                    }),
                     WindowEvent::Pointer(pointer) => {
-                        // The bar never takes focus, so pressing it doesn't
-                        // deactivate a flyout: close them here (the clock's and
-                        // the ^ button's own clicks toggle theirs instead).
-                        if let PointerEvent::Press(point, _) = pointer {
-                            let target = bar.target_at(point);
-                            if target != Some(Target::Clock) {
-                                calendar.close(true);
-                            }
-                            if target != Some(Target::Chevron) {
-                                overflow.close(true);
-                            }
+                        let parts = &mut Parts {
+                            bar: &mut bar,
+                            view: &mut tray_view,
+                            overflow: &mut overflow,
+                        };
+                        let handled = tray_drag.handle_pointer(TrayPlace::Bar, pointer, parts);
+                        if handled == Handled::Pass {
+                            bar_tooltip(
+                                &mut tooltip,
+                                &bar,
+                                &tray_view,
+                                pointer,
+                                tray_drag.is_held(),
+                            );
+                        } else {
+                            tooltip.hide(&tray_view);
                         }
-                        // Tray apps hear about moves and presses too, not just
-                        // clicks (double-clicks and their own pop-ups need them).
-                        tray_mouse_before_bar(
-                            &mut bar,
-                            &mut tray_view,
-                            tray.as_ref(),
-                            &mut overflow,
-                            pointer,
-                        );
-                        // The bar's look follows from the window events that the
-                        // action triggers (activation, minimize), not from the click.
-                        if let Some(click) = bar.handle_pointer(pointer) {
-                            match (click.target, click.mouse) {
-                                (Target::App(index), MouseButton::Left) => {
-                                    apps.click(index);
+                        if handled == Handled::Moved {
+                            show_tray(&mut bar, &mut tray_view, tray.as_ref(), &mut overflow);
+                        }
+                        if handled == Handled::Pass {
+                            // The bar never takes focus, so pressing it doesn't
+                            // deactivate a flyout: close them here (the clock's and
+                            // the ^ button's own clicks toggle theirs instead).
+                            if let PointerEvent::Press(point, _) = pointer {
+                                let target = bar.target_at(point);
+                                if target != Some(Target::Clock) {
+                                    calendar.close(true);
                                 }
-                                (Target::App(index), MouseButton::Right) => {
-                                    let pins_changed =
-                                        show_button_menu(&bar, &mut apps, index, click.at);
-                                    // Worker wake-ups and clock ticks sent while the
-                                    // menu was open were lost (see `tessera_win::menu`).
-                                    let icons_changed = apps.collect_icons();
-                                    if pins_changed || icons_changed {
-                                        show_buttons(&mut bar, &apps);
+                                if target != Some(Target::Chevron) {
+                                    overflow.close(true);
+                                }
+                            }
+                            // Tray apps hear about moves and presses too, not just
+                            // clicks (double-clicks and their own pop-ups need them).
+                            tray_mouse_before_bar(
+                                &mut bar,
+                                &mut tray_view,
+                                tray.as_ref(),
+                                &mut overflow,
+                                pointer,
+                            );
+                            // The bar's look follows from the window events that the
+                            // action triggers (activation, minimize), not from the click.
+                            if let Some(click) = bar.handle_pointer(pointer) {
+                                match (click.target, click.mouse) {
+                                    (Target::App(index), MouseButton::Left) => {
+                                        apps.click(index);
                                     }
-                                    show_clock(&mut bar, &mut clock);
+                                    (Target::App(index), MouseButton::Right) => {
+                                        let pins_changed =
+                                            show_button_menu(&bar, &mut apps, index, click.at);
+                                        // Worker wake-ups and clock ticks sent while the
+                                        // menu was open were lost (see `tessera_win::menu`).
+                                        let icons_changed = apps.collect_icons();
+                                        if pins_changed || icons_changed {
+                                            show_buttons(&mut bar, &apps);
+                                        }
+                                        show_clock(&mut bar, &mut clock);
+                                    }
+                                    (Target::Clock, MouseButton::Left) => {
+                                        toggle_calendar(&mut calendar, &bar);
+                                    }
+                                    (Target::Clock, MouseButton::Right) => {}
+                                    (Target::Tray(index), mouse) => {
+                                        let at = to_screen(&bar, click.at);
+                                        tray_view.pointer(
+                                            TrayPlace::Bar,
+                                            index,
+                                            TrayPointer::Click(mouse),
+                                            at,
+                                        );
+                                    }
+                                    // The press already closed the calendar.
+                                    (Target::Chevron, MouseButton::Left) => {
+                                        toggle_overflow(&mut overflow, &bar);
+                                    }
+                                    (Target::Chevron, MouseButton::Right) => {}
                                 }
-                                (Target::Clock, MouseButton::Left) => {
-                                    toggle_calendar(&mut calendar, &bar);
-                                }
-                                (Target::Clock, MouseButton::Right) => {}
-                                (Target::Tray(index), mouse) => {
-                                    let at = to_screen(&bar, click.at);
-                                    tray_view.pointer(
-                                        TrayPlace::Bar,
-                                        index,
-                                        TrayPointer::Click(mouse),
-                                        at,
-                                    );
-                                }
-                                // The press already closed the calendar.
-                                (Target::Chevron, MouseButton::Left) => {
-                                    toggle_overflow(&mut overflow, &bar);
-                                }
-                                (Target::Chevron, MouseButton::Right) => {}
                             }
                         }
                     }
@@ -425,16 +491,54 @@ fn run_shell(
                     // or switched windows: focus stays where they put it.
                     WindowEvent::Deactivated
                     | WindowEvent::DpiChanged(_)
-                    | WindowEvent::DisplayChanged => overflow.close(false),
-                    WindowEvent::KeyDown(key) if key == VK_ESCAPE => overflow.close(true),
+                    | WindowEvent::DisplayChanged => {
+                        tooltip.hide(&tray_view);
+                        tray_drag.cancel(&mut Parts {
+                            bar: &mut bar,
+                            view: &mut tray_view,
+                            overflow: &mut overflow,
+                        });
+                        overflow.close(false);
+                    }
+                    WindowEvent::KeyDown(key) if key == VK_ESCAPE => {
+                        tooltip.hide(&tray_view);
+                        overflow.close(true);
+                    }
+                    WindowEvent::CaptureLost => tray_drag.capture_lost(&mut Parts {
+                        bar: &mut bar,
+                        view: &mut tray_view,
+                        overflow: &mut overflow,
+                    }),
                     WindowEvent::Pointer(pointer) => {
-                        overflow_pointer(
-                            &mut bar,
-                            &mut tray_view,
-                            tray.as_ref(),
-                            &mut overflow,
-                            pointer,
-                        );
+                        let parts = &mut Parts {
+                            bar: &mut bar,
+                            view: &mut tray_view,
+                            overflow: &mut overflow,
+                        };
+                        match tray_drag.handle_pointer(TrayPlace::Overflow, pointer, parts) {
+                            Handled::Pass => {
+                                panel_tooltip(
+                                    &mut tooltip,
+                                    &bar,
+                                    &overflow,
+                                    &tray_view,
+                                    pointer,
+                                    tray_drag.is_held(),
+                                );
+                                overflow_pointer(
+                                    &mut bar,
+                                    &mut tray_view,
+                                    tray.as_ref(),
+                                    &mut overflow,
+                                    pointer,
+                                );
+                            }
+                            Handled::Moved => {
+                                tooltip.hide(&tray_view);
+                                show_tray(&mut bar, &mut tray_view, tray.as_ref(), &mut overflow);
+                            }
+                            Handled::Taken => tooltip.hide(&tray_view),
+                        }
                     }
                     _ => {}
                 }
@@ -459,6 +563,18 @@ fn run_shell(
         // Any event may have opened or closed the hidden-icons panel.
         if let Err(error) = bar.set_overflow_open(overflow.is_open()) {
             tracing::error!("drawing the ^ button failed: {error:#}");
+        }
+        // Any event may also have moved icons; apps asking where theirs is
+        // are answered from this table, inside their own call.
+        if let Some(host) = &tray {
+            host.set_icon_rects(icon_rects(
+                &tray_view.keys(TrayPlace::Bar),
+                &tray_view.keys(TrayPlace::Overflow),
+                |index| bar.tray_slot_screen_rect(index),
+                |index| overflow.cell_screen_rect(index),
+                bar.chevron_screen_rect(),
+                overflow.is_open(),
+            ));
         }
         flow
     })?;
@@ -517,12 +633,12 @@ fn show_tray(
 }
 
 /// What a move or press means for a tray icon's app; `None` for releases
-/// and leaving (clicks are reported separately).
+/// and leaving (clicks are reported separately) and resting (tooltips).
 fn early_tray_pointer(pointer: PointerEvent) -> Option<(Point, TrayPointer)> {
     match pointer {
         PointerEvent::Move(point) => Some((point, TrayPointer::Move)),
         PointerEvent::Press(point, mouse) => Some((point, TrayPointer::Press(mouse))),
-        PointerEvent::Release(..) | PointerEvent::Leave => None,
+        PointerEvent::Release(..) | PointerEvent::Leave | PointerEvent::Hover(_) => None,
     }
 }
 
@@ -608,6 +724,69 @@ fn to_screen(bar: &TaskbarWindow, point: Point) -> ScreenPoint {
         x: rect.x + point.x,
         y: rect.y + point.y,
     }
+}
+
+/// Where a mouse event happened (window pixels); `None` for leaving.
+fn pointer_point(pointer: PointerEvent) -> Option<Point> {
+    match pointer {
+        PointerEvent::Move(point)
+        | PointerEvent::Hover(point)
+        | PointerEvent::Press(point, _)
+        | PointerEvent::Release(point, _) => Some(point),
+        PointerEvent::Leave => None,
+    }
+}
+
+/// Where tooltips may go: the bar's monitor, at the bar's scale.
+fn tooltip_screen(bar: &TaskbarWindow) -> Screen {
+    Screen {
+        scale: bar.scale(),
+        bounds: bar.monitor_rect(),
+    }
+}
+
+/// Passes a mouse event on the bar to the tray tooltips. `held` is true
+/// while a press or drag on a tray icon is in progress.
+fn bar_tooltip(
+    tooltip: &mut TrayTooltip,
+    bar: &TaskbarWindow,
+    view: &TrayView,
+    pointer: PointerEvent,
+    held: bool,
+) {
+    let point = pointer_point(pointer);
+    let spot = point.and_then(|point| match bar.target_at(point)? {
+        Target::Tray(index) => Some(HoverSpot {
+            key: view.key_at(TrayPlace::Bar, index)?,
+            anchor: bar.tray_slot_screen_rect(index)?,
+        }),
+        _ => None,
+    });
+    let at = point.map_or(ScreenPoint { x: 0, y: 0 }, |point| to_screen(bar, point));
+    tooltip.handle_pointer(pointer, spot, at, held, view, tooltip_screen(bar));
+}
+
+/// Passes a mouse event on the hidden-icons panel to the tray tooltips.
+fn panel_tooltip(
+    tooltip: &mut TrayTooltip,
+    bar: &TaskbarWindow,
+    overflow: &OverflowFlyout,
+    view: &TrayView,
+    pointer: PointerEvent,
+    held: bool,
+) {
+    let point = pointer_point(pointer);
+    let spot = point.and_then(|point| {
+        let index = overflow.target_at(point)?;
+        Some(HoverSpot {
+            key: view.key_at(TrayPlace::Overflow, index)?,
+            anchor: overflow.cell_screen_rect(index)?,
+        })
+    });
+    let at = point.map_or(ScreenPoint { x: 0, y: 0 }, |point| {
+        overflow.to_screen(point)
+    });
+    tooltip.handle_pointer(pointer, spot, at, held, view, tooltip_screen(bar));
 }
 
 /// Reads the time, shows it and aims the clock's timer at the next change.

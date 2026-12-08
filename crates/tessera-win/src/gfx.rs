@@ -37,8 +37,8 @@ use windows::Win32::Graphics::DirectComposition::{
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWriteCreateFactory,
-    IDWriteFactory,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS,
+    DWriteCreateFactory, IDWriteFactory,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -142,6 +142,56 @@ pub enum TextAlign {
     Center,
     /// Against the leading edge (the left, in left-to-right languages).
     Leading,
+}
+
+/// The size `text` takes when drawn with `font_family` at `size` pixels,
+/// wrapped at `max_width` pixels, as (width, height) in pixels (rounded up
+/// to whole pixels). Line breaks in the text are kept. `None` if DirectWrite
+/// can't lay it out.
+///
+/// Needs no window or GPU, so a box can be sized to its text before it is
+/// drawn.
+#[must_use]
+pub fn measure_text(
+    text: &str,
+    font_family: &str,
+    size: f32,
+    max_width: f32,
+) -> Option<(u32, u32)> {
+    // SAFETY: the shared factory is created by Windows once per process and
+    // handed out again; the strings outlive the calls; standard weight,
+    // style and stretch values.
+    let metrics = unsafe {
+        let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
+        let format = dwrite
+            .CreateTextFormat(
+                &HSTRING::from(font_family),
+                None,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                &HSTRING::from("en-us"),
+            )
+            .ok()?;
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let layout = dwrite
+            .CreateTextLayout(&wide, &format, max_width.max(1.0), f32::MAX)
+            .ok()?;
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        layout.GetMetrics(&raw mut metrics).ok()?;
+        metrics
+    };
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "text sizes are small, positive and rounded up first"
+    )]
+    let whole = |value: f32| value.max(0.0).ceil() as u32;
+    Some((
+        whole(metrics.widthIncludingTrailingWhitespace),
+        whole(metrics.height),
+    ))
 }
 
 /// An image as plain pixels in memory: 32-bit BGRA with premultiplied alpha
@@ -647,5 +697,19 @@ mod tests {
         let device = GraphicsDevice::new().unwrap();
         let pixels = Pixels::new(4, 4, vec![0xFF; 64]).unwrap();
         assert!(device.create_bitmap(&pixels).is_ok());
+    }
+
+    #[test]
+    #[ignore = "uses DirectWrite and installed fonts; run manually with --ignored on Windows"]
+    fn text_is_measured_and_wraps_at_the_width_given() {
+        let (width, height) = measure_text("Speakers: 36%", "Segoe UI", 12.0, 400.0).unwrap();
+        assert!((40..200).contains(&width), "width {width}");
+        assert!((10..30).contains(&height), "height {height}");
+        // Two lines, whether by line break or by wrapping.
+        let (_, two_lines) = measure_text("One\nTwo", "Segoe UI", 12.0, 400.0).unwrap();
+        assert!(two_lines >= height * 2 - 2, "{two_lines} vs {height}");
+        let (narrow, wrapped) =
+            measure_text("A rather long tooltip text", "Segoe UI", 12.0, 60.0).unwrap();
+        assert!(narrow <= 60 && wrapped > height, "{narrow} × {wrapped}");
     }
 }

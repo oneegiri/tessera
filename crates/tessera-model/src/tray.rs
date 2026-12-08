@@ -179,6 +179,43 @@ pub struct Outcome {
     pub balloon: Option<Balloon>,
 }
 
+/// Which corner of its icon's rectangle an app asks for.
+/// `Shell_NotifyIconGetRect` asks twice, once per corner, because each
+/// answer is a single number holding one point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RectCorner {
+    /// The left and top edges.
+    TopLeft,
+    /// The right and bottom edges.
+    BottomRight,
+}
+
+/// The answer to one corner question for the rectangle `left`, `top`,
+/// `right`, `bottom` (screen pixels): the point packed as `MAKELONG(x, y)`,
+/// x in the low 16 bits and y in the next 16, each as a signed 16-bit value
+/// so positions left of or above the main monitor survive.
+///
+/// # Examples
+///
+/// ```
+/// use tessera_model::tray::{RectCorner, corner_reply};
+/// assert_eq!(corner_reply(RectCorner::TopLeft, 10, 20, 34, 44), 0x0014_000A);
+/// ```
+#[must_use]
+pub fn corner_reply(corner: RectCorner, left: i32, top: i32, right: i32, bottom: i32) -> isize {
+    let (x, y) = match corner {
+        RectCorner::TopLeft => (left, top),
+        RectCorner::BottomRight => (right, bottom),
+    };
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "MAKELONG keeps the low 16 bits of each coordinate by design"
+    )]
+    let packed = u32::from(x as u16) | (u32::from(y as u16) << 16);
+    isize::try_from(packed).unwrap_or(0)
+}
+
 /// All tray icons, in the order they were added.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrayIcons {
@@ -199,11 +236,37 @@ impl TrayIcons {
         &self.icons
     }
 
+    /// The icon an app names by its window and number, or by GUID when it
+    /// gives one (the same rule as for requests).
+    #[must_use]
+    pub fn named(&self, window: isize, id: u32, guid: Option<u128>) -> Option<&TrayIcon> {
+        let fields = IconFields {
+            window,
+            id,
+            guid,
+            ..IconFields::default()
+        };
+        self.icons.iter().find(|icon| icon.is_named_by(&fields))
+    }
+
     /// Applies one request from an app.
     pub fn apply(&mut self, message: &TrayMessage) -> Outcome {
         let fields = &message.fields;
         let found = self.icons.iter().position(|icon| icon.is_named_by(fields));
         match (message.command, found) {
+            // Some apps answer `TaskbarCreated` with a modify for an icon the
+            // new taskbar has never seen (Explorer's own volume icon does,
+            // depending on timing) and never retry with an add. A modify
+            // that carries a picture is enough to show the icon, so it is
+            // taken as an add; without one it would be a blank icon.
+            (TrayCommand::Modify, None) if fields.icon.is_some() => {
+                self.icons.push(TrayIcon::from_fields(fields));
+                Outcome {
+                    accepted: true,
+                    changed: true,
+                    balloon: balloon_of(fields),
+                }
+            }
             (TrayCommand::Add, None) => {
                 self.icons.push(TrayIcon::from_fields(fields));
                 Outcome {
@@ -284,6 +347,40 @@ pub enum TrayMouse {
     RightDown,
     /// The right button came up on the icon (asks for the app's menu).
     RightUp,
+    /// The pointer rested on the icon: an app drawing its own hover pop-up
+    /// should show it now (`NIN_POPUPOPEN`, version 4 only).
+    PopupOpen,
+    /// The pointer left the icon: the app's own pop-up should close
+    /// (`NIN_POPUPCLOSE`, version 4 only).
+    PopupClose,
+}
+
+/// What resting the pointer on a tray icon does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoverAction {
+    /// Show the icon's tooltip text.
+    Tooltip,
+    /// Tell the app, which shows its own pop-up instead (version 4 apps that
+    /// didn't ask for the standard tooltip).
+    AppPopup,
+    /// Nothing to show (no tooltip text).
+    Nothing,
+}
+
+impl TrayIcon {
+    /// What resting the pointer on this icon does, as Windows decides it:
+    /// version 4 apps without `NIF_SHOWTIP` draw their own pop-up; every
+    /// other icon shows its tooltip text, if it has any.
+    #[must_use]
+    pub fn hover_action(&self) -> HoverAction {
+        if self.version >= 4 && !self.show_tip {
+            HoverAction::AppPopup
+        } else if self.tip.trim().is_empty() {
+            HoverAction::Nothing
+        } else {
+            HoverAction::Tooltip
+        }
+    }
 }
 
 /// One message to send to an icon's app: `PostMessage(window,
@@ -314,6 +411,10 @@ mod codes {
     pub const CONTEXT_MENU: u32 = 0x007B;
     /// `NIN_SELECT` (`WM_USER`): the icon was chosen with the mouse.
     pub const SELECT: u32 = 0x0400;
+    /// `NIN_POPUPOPEN` (`WM_USER + 6`): show the app's own hover pop-up.
+    pub const POPUP_OPEN: u32 = 0x0406;
+    /// `NIN_POPUPCLOSE` (`WM_USER + 7`): close the app's own hover pop-up.
+    pub const POPUP_CLOSE: u32 = 0x0407;
 }
 
 /// The messages that tell an app about `mouse` on its icon `id`, in the
@@ -344,6 +445,10 @@ pub fn callback_messages(
         TrayMouse::LeftDoubleUp => vec![codes::LEFT_UP],
         TrayMouse::RightDown => vec![codes::RIGHT_DOWN],
         TrayMouse::RightUp => vec![codes::RIGHT_UP, codes::CONTEXT_MENU],
+        // Only version 4 apps know these messages.
+        TrayMouse::PopupOpen if version >= 4 => vec![codes::POPUP_OPEN],
+        TrayMouse::PopupClose if version >= 4 => vec![codes::POPUP_CLOSE],
+        TrayMouse::PopupOpen | TrayMouse::PopupClose => Vec::new(),
     };
     if version < 3 {
         messages.retain(|&code| code != codes::SELECT && code != codes::CONTEXT_MENU);
@@ -525,11 +630,69 @@ mod tests {
     }
 
     #[test]
+    fn icons_are_looked_up_by_window_and_number_or_by_guid() {
+        let mut tray = TrayIcons::new();
+        tray.apply(&add(full(100, 1)));
+        tray.apply(&add(IconFields {
+            guid: Some(7),
+            ..full(200, 2)
+        }));
+        assert_eq!(tray.named(100, 1, None).map(|icon| icon.id), Some(1));
+        assert!(tray.named(100, 2, None).is_none());
+        // A GUID alone names the icon, whatever window and number come with it.
+        assert_eq!(tray.named(0, 0, Some(7)).map(|icon| icon.window), Some(200));
+        assert!(tray.named(100, 1, Some(8)).is_none());
+    }
+
+    #[test]
+    fn corner_replies_pack_the_point_into_one_number() {
+        assert_eq!(
+            corner_reply(RectCorner::TopLeft, 10, 20, 34, 44),
+            0x0014_000A
+        );
+        assert_eq!(
+            corner_reply(RectCorner::BottomRight, 10, 20, 34, 44),
+            0x002C_0022
+        );
+    }
+
+    #[test]
+    fn corner_replies_keep_negative_positions_as_signed_16_bit_values() {
+        // A monitor left of the main one: x = -100 → 0xFF9C.
+        let reply = corner_reply(RectCorner::TopLeft, -100, 5, 0, 0);
+        assert_eq!(reply, 0x0005_FF9C);
+        #[expect(clippy::cast_possible_truncation, reason = "reading back the low word")]
+        let x = reply as u16 as i16;
+        assert_eq!(x, -100);
+    }
+
+    #[test]
+    fn modifying_an_unknown_icon_with_a_picture_adds_it() {
+        let mut tray = TrayIcons::new();
+        let outcome = tray.apply(&message(TrayCommand::Modify, full(100, 1)));
+        assert!(outcome.accepted && outcome.changed);
+        assert_eq!(tray.icons().len(), 1);
+        assert_eq!(tray.icons()[0].icon, 0x50);
+    }
+
+    #[test]
+    fn modifying_an_unknown_icon_without_a_picture_is_refused() {
+        let mut tray = TrayIcons::new();
+        let change = IconFields {
+            tip: Some("Sync".to_owned()),
+            show_tip: true,
+            ..fields(100, 1)
+        };
+        let outcome = tray.apply(&message(TrayCommand::Modify, change));
+        assert_eq!(outcome, Outcome::default());
+        assert!(tray.icons().is_empty());
+    }
+
+    #[test]
     fn requests_for_unknown_icons_are_refused() {
         let mut tray = TrayIcons::new();
         tray.apply(&add(full(100, 1)));
         for command in [
-            TrayCommand::Modify,
             TrayCommand::Delete,
             TrayCommand::SetVersion,
             TrayCommand::SetFocus,
@@ -821,5 +984,69 @@ mod tests {
         assert!(tray.remove_dead(|window| window != 100));
         assert_eq!(tray.icons().len(), 1);
         assert_eq!(tray.icons()[0].window, 200);
+    }
+
+    fn shown(version: u32, show_tip: bool, tip: &str) -> TrayIcon {
+        TrayIcon {
+            window: 1,
+            id: 1,
+            guid: None,
+            callback_message: 0x8000,
+            icon: 1,
+            tip: tip.to_owned(),
+            hidden: false,
+            version,
+            show_tip,
+        }
+    }
+
+    #[test]
+    fn version_4_apps_hear_when_their_own_popup_should_open_and_close() {
+        let open = callback_messages(4, 7, TrayMouse::PopupOpen, 300, 1050);
+        assert_eq!(
+            open,
+            [CallbackMessage {
+                wparam: 300 | (1050 << 16),
+                lparam: 0x0406 | (7 << 16),
+            }]
+        );
+        let close = callback_messages(4, 7, TrayMouse::PopupClose, 300, 1050);
+        assert_eq!(close[0].lparam, 0x0407 | (7 << 16));
+    }
+
+    #[test]
+    fn older_apps_never_hear_about_popups() {
+        for version in [0, 3] {
+            assert!(callback_messages(version, 7, TrayMouse::PopupOpen, 1, 1).is_empty());
+            assert!(callback_messages(version, 7, TrayMouse::PopupClose, 1, 1).is_empty());
+        }
+    }
+
+    #[test]
+    fn resting_on_an_icon_shows_its_tooltip() {
+        assert_eq!(
+            shown(0, false, "Speakers: 36%").hover_action(),
+            HoverAction::Tooltip
+        );
+        assert_eq!(
+            shown(3, false, "Dropbox").hover_action(),
+            HoverAction::Tooltip
+        );
+        assert_eq!(shown(4, true, "Teams").hover_action(), HoverAction::Tooltip);
+    }
+
+    #[test]
+    fn version_4_apps_without_the_standard_tooltip_get_their_own_popup() {
+        assert_eq!(
+            shown(4, false, "Rich").hover_action(),
+            HoverAction::AppPopup
+        );
+        assert_eq!(shown(4, false, "").hover_action(), HoverAction::AppPopup);
+    }
+
+    #[test]
+    fn icons_without_tooltip_text_show_nothing() {
+        assert_eq!(shown(0, false, "").hover_action(), HoverAction::Nothing);
+        assert_eq!(shown(4, true, "  \n ").hover_action(), HoverAction::Nothing);
     }
 }

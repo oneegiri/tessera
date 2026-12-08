@@ -26,7 +26,7 @@ use tessera_win::appbar::{self, AppBar, Edge};
 use tessera_win::menu::{self, MenuEntry, ScreenPoint};
 use tessera_win::message_loop::{Point, PointerEvent, WindowId};
 use tessera_win::monitor::{self, MonitorInfo, PixelRect};
-use tessera_win::window::Window;
+use tessera_win::window::{MouseCapture, Window};
 
 use super::clock::ClockText;
 use super::pointer::{Click, PointerState};
@@ -106,6 +106,18 @@ const PRESSED_BACKGROUND: Color = Color {
     b: 0xFF,
     a: 0x0C,
 };
+/// Highlight over the tray area while a dragged icon would land there.
+const DROP_BACKGROUND: Color = Color {
+    r: 0xFF,
+    g: 0xFF,
+    b: 0xFF,
+    a: 0x10,
+};
+/// Veil of bar color drawn over the dragged icon, so it looks faded.
+const FADE_COLOR: Color = Color {
+    a: 0xB0,
+    ..BAR_COLOR
+};
 /// Indicator under the foreground app (until skins bring the accent color).
 const ACTIVE_INDICATOR_COLOR: Color = Color::rgb(0x4C, 0xC2, 0xFF);
 /// Indicator under other running apps.
@@ -160,6 +172,22 @@ pub struct TrayButton {
     pub icon: Option<Arc<Pixels>>,
 }
 
+/// How a drag of tray icons shows on the bar.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BarDrag {
+    /// The bar icon being dragged away (drawn faded).
+    pub dragged: Option<usize>,
+    /// Letting go now would move the dragged icon onto the bar (the tray
+    /// area is highlighted).
+    pub drop_target: bool,
+    /// Letting go now would hide the dragged icon via the ^ button (it is
+    /// highlighted).
+    pub chevron_target: bool,
+    /// An icon from the bar is being dragged: the ^ button shows even when
+    /// nothing is hidden yet, so there is somewhere to drop it.
+    pub show_chevron: bool,
+}
+
 /// Everything the bar shows besides the pointer's hover and press.
 #[derive(Debug, Clone, Copy)]
 pub struct BarContent<'a> {
@@ -171,6 +199,8 @@ pub struct BarContent<'a> {
     pub chevron: Chevron,
     /// The clock's text.
     pub clock: &'a ClockText,
+    /// A drag of tray icons in progress.
+    pub drag: BarDrag,
 }
 
 /// What one button shows.
@@ -278,6 +308,24 @@ pub fn chevron_slot(width: u32, height: u32, scale: Scale, tray_count: usize) ->
     }
 }
 
+/// Where an icon dragged from the hidden panel can be dropped onto the bar:
+/// the tray icons, the ^ button and one more column left of it (so there is
+/// room even with no icons on the bar), up to the clock.
+#[must_use]
+pub fn tray_drop_zone(width: u32, height: u32, scale: Scale, tray_count: usize) -> Rect {
+    let slot = whole_px(scale, TRAY_SLOT_DIP);
+    let left = (chevron_slot(width, height, scale, tray_count).x - slot).max(0.0);
+    let right = clock_slot(width, height, scale).x;
+    #[expect(clippy::cast_precision_loss, reason = "sizes are tiny")]
+    let height = height as f32;
+    Rect {
+        x: left,
+        y: 0.0,
+        width: (right - left).max(0.0),
+        height,
+    }
+}
+
 /// The clock's column: full bar height at the right end, on whole pixels.
 #[must_use]
 pub fn clock_slot(width: u32, height: u32, scale: Scale) -> Rect {
@@ -359,8 +407,7 @@ fn push_tray_button(
             color,
         });
     }
-    let side = whole_px(scale, TRAY_ICON_DIP);
-    let icon = centred_in(slot, side, ((slot.height - side) / 2.0).round(), side);
+    let icon = tray_icon_rect(scale, slot);
     scene.push(match &button.icon {
         Some(pixels) => DrawCommand::Image {
             pixels: Arc::clone(pixels),
@@ -372,6 +419,13 @@ fn push_tray_button(
             color: PLACEHOLDER_COLOR,
         },
     });
+}
+
+/// Where a tray icon's picture goes in its column `slot`: centred, on
+/// whole pixels.
+fn tray_icon_rect(scale: Scale, slot: &Rect) -> Rect {
+    let side = whole_px(scale, TRAY_ICON_DIP);
+    centred_in(slot, side, ((slot.height - side) / 2.0).round(), side)
 }
 
 /// Draws the ^ button in `slot`: highlight (always while the panel is
@@ -564,7 +618,13 @@ pub fn bar_scene(
         tray,
         chevron,
         clock,
+        drag,
     } = content;
+    let chevron = if chevron == Chevron::Hidden && drag.show_chevron {
+        Chevron::Closed
+    } else {
+        chevron
+    };
     let mut scene = Scene::new(width, height);
     let bounds = scene.bounds();
     scene.push(DrawCommand::Clear(BAR_COLOR));
@@ -598,17 +658,42 @@ pub fn bar_scene(
         let state = state_of(Target::App(index), hovered, pressed);
         push_button(&mut scene, scale, slot, button, state);
     }
+    if drag.drop_target {
+        let zone = tray_drop_zone(width, height, scale, tray.len());
+        let highlight_height = whole_px(scale, HIGHLIGHT_DIP);
+        scene.push(DrawCommand::RoundedRect {
+            rect: Rect {
+                y: ((zone.height - highlight_height) / 2.0).round(),
+                height: highlight_height,
+                ..zone
+            },
+            radius: scale.px(HIGHLIGHT_RADIUS_DIP),
+            color: DROP_BACKGROUND,
+        });
+    }
     let tray_slots = tray_slots(width, height, scale, tray.len());
     for (index, (slot, button)) in tray_slots.iter().zip(tray).enumerate() {
         let state = state_of(Target::Tray(index), hovered, pressed);
         push_tray_button(&mut scene, scale, slot, button, state);
+        if drag.dragged == Some(index) {
+            scene.push(DrawCommand::RoundedRect {
+                rect: tray_icon_rect(scale, slot),
+                radius: 0.0,
+                color: FADE_COLOR,
+            });
+        }
     }
+    let chevron_state = if drag.chevron_target {
+        ButtonState::Hovered
+    } else {
+        state_of(Target::Chevron, hovered, pressed)
+    };
     push_chevron(
         &mut scene,
         scale,
         &chevron_slot(width, height, scale, tray.len()),
         chevron,
-        state_of(Target::Chevron, hovered, pressed),
+        chevron_state,
     );
     let clock_state = state_of(Target::Clock, hovered, pressed);
     push_clock(
@@ -631,6 +716,8 @@ pub struct TaskbarWindow {
     presenter: Presenter<DirectBackend>,
     /// Current placement.
     rect: PixelRect,
+    /// The monitor the bar is on.
+    monitor: PixelRect,
     /// Current DIP-to-pixel scale.
     scale: Scale,
     /// The buttons, in order.
@@ -643,6 +730,8 @@ pub struct TaskbarWindow {
     chevron: Chevron,
     /// Mouse position and press over the bar.
     pointer: PointerState<Target>,
+    /// A drag of tray icons in progress.
+    drag: BarDrag,
 }
 
 impl TaskbarWindow {
@@ -664,12 +753,14 @@ impl TaskbarWindow {
             appbar,
             presenter: Presenter::new(DirectBackend::new(window, rect.width, rect.height)),
             rect,
+            monitor: monitor.rect,
             scale: Scale::from_dpi(monitor.dpi),
             buttons: Vec::new(),
             clock: ClockText::default(),
             tray: Vec::new(),
             chevron: Chevron::Hidden,
             pointer: PointerState::default(),
+            drag: BarDrag::default(),
         };
         bar.redraw().context("cannot draw the first frame")?;
         bar.presenter.backend().window().show();
@@ -697,6 +788,7 @@ impl TaskbarWindow {
             .appbar
             .reserve(monitor.rect, BAR_EDGE, bar_thickness(monitor));
         let scale = Scale::from_dpi(monitor.dpi);
+        self.monitor = monitor.rect;
         if rect == self.rect && scale == self.scale {
             return Ok(());
         }
@@ -739,7 +831,7 @@ impl TaskbarWindow {
     /// opens above it); `None` while it isn't shown.
     #[must_use]
     pub fn chevron_screen_rect(&self) -> Option<PixelRect> {
-        if self.chevron == Chevron::Hidden {
+        if self.chevron == Chevron::Hidden && !self.drag.show_chevron {
             return None;
         }
         let slot = chevron_slot(
@@ -748,17 +840,81 @@ impl TaskbarWindow {
             self.scale,
             self.tray.len(),
         );
+        Some(self.slot_on_screen(slot))
+    }
+
+    /// Tray icon `index`'s column on screen (tooltips open above it);
+    /// `None` if there is no such icon.
+    #[must_use]
+    pub fn tray_slot_screen_rect(&self, index: usize) -> Option<PixelRect> {
+        self.tray_slots()
+            .get(index)
+            .map(|slot| self.slot_on_screen(*slot))
+    }
+
+    /// The bar's monitor, in screen pixels (tooltips stay inside it).
+    #[must_use]
+    pub fn monitor_rect(&self) -> PixelRect {
+        self.monitor
+    }
+
+    /// Where an icon dragged from the hidden panel can be dropped onto the
+    /// bar (see [`tray_drop_zone`]), on screen.
+    #[must_use]
+    pub fn tray_drop_zone_screen(&self) -> PixelRect {
+        self.slot_on_screen(tray_drop_zone(
+            self.rect.width,
+            self.rect.height,
+            self.scale,
+            self.tray.len(),
+        ))
+    }
+
+    /// Shows a drag of tray icons (see [`BarDrag`]), redrawing if it
+    /// changed. A failed redraw is logged.
+    pub fn set_drag(&mut self, drag: BarDrag) {
+        if drag == self.drag {
+            return;
+        }
+        self.drag = drag;
+        if let Err(error) = self.redraw() {
+            tracing::error!("redrawing the taskbar during a drag failed: {error:#}");
+        }
+    }
+
+    /// Forgets the target being held down, so letting go clicks nothing (a
+    /// drag started from it).
+    pub fn cancel_press(&mut self) {
+        self.pointer.cancel_press();
+    }
+
+    /// Sends every mouse event to the bar until the guard is dropped (for
+    /// drags that leave the bar).
+    #[must_use]
+    pub fn capture_mouse(&self) -> MouseCapture {
+        self.presenter.backend().window().capture_mouse()
+    }
+
+    /// Windows' drag distance at the bar's scaling, in pixels (width and
+    /// height of the rectangle around a press).
+    #[must_use]
+    pub fn drag_distance(&self) -> (u32, u32) {
+        self.presenter.backend().window().drag_distance()
+    }
+
+    /// A rectangle in the bar (window pixels, whole numbers) on screen.
+    fn slot_on_screen(&self, slot: Rect) -> PixelRect {
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
             reason = "slots are whole, positive and tiny"
         )]
-        Some(PixelRect {
+        PixelRect {
             x: self.rect.x + slot.x as i32,
             y: self.rect.y + slot.y as i32,
             width: slot.width as u32,
             height: slot.height as u32,
-        })
+        }
     }
 
     /// The pixel size app icons should have at the bar's current scaling.
@@ -946,6 +1102,7 @@ impl TaskbarWindow {
             tray: &self.tray,
             chevron: self.chevron,
             clock: &self.clock,
+            drag: self.drag,
         };
         let scene = bar_scene(
             self.rect.width,
@@ -1000,6 +1157,7 @@ mod tests {
             tray: &[],
             chevron: Chevron::Hidden,
             clock: &ClockText::default(),
+            drag: BarDrag::default(),
         };
         bar_scene(
             width,
@@ -1024,13 +1182,106 @@ mod tests {
         hovered: Option<Target>,
         pressed: Option<Target>,
     ) -> Scene {
+        scene_dragging(tray, chevron, BarDrag::default(), hovered, pressed)
+    }
+
+    /// Like [`scene_with_chevron`], during the drag `drag`.
+    fn scene_dragging(
+        tray: &[TrayButton],
+        chevron: Chevron,
+        drag: BarDrag,
+        hovered: Option<Target>,
+        pressed: Option<Target>,
+    ) -> Scene {
         let content = BarContent {
             buttons: &[],
             tray,
             chevron,
             clock: &clock_text(),
+            drag,
         };
         bar_scene(1000, 48, Scale::from_dpi(96), content, hovered, pressed)
+    }
+
+    #[test]
+    fn drop_zone_covers_tray_icons_chevron_and_one_more_column_up_to_the_clock() {
+        let scale = Scale::from_dpi(96);
+        // Two icons from 854; ^ at 830; one more column from 806; clock at 906.
+        assert_eq!(
+            tray_drop_zone(1000, 48, scale, 2),
+            rect(806.0, 0.0, 100.0, 48.0)
+        );
+        // No icons on the bar: still room for a drop.
+        assert_eq!(
+            tray_drop_zone(1000, 48, scale, 0),
+            rect(854.0, 0.0, 52.0, 48.0)
+        );
+    }
+
+    #[test]
+    fn the_dragged_tray_icon_is_drawn_faded() {
+        let tray = [TrayButton { icon: None }, TrayButton { icon: None }];
+        let drag = BarDrag {
+            dragged: Some(1),
+            show_chevron: true,
+            ..BarDrag::default()
+        };
+        let scene = scene_dragging(&tray, Chevron::Closed, drag, None, None);
+        assert_eq!(
+            shapes(&scene, FADE_COLOR),
+            [(
+                shapes(&scene, FADE_COLOR)[0].0,
+                rect(882.0, 16.0, 16.0, 16.0)
+            )]
+        );
+        let placeholder = shapes(&scene, PLACEHOLDER_COLOR)[1].0;
+        assert!(shapes(&scene, FADE_COLOR)[0].0 > placeholder);
+    }
+
+    #[test]
+    fn a_tray_area_the_icon_would_land_in_is_highlighted() {
+        let tray = [TrayButton { icon: None }];
+        let drag = BarDrag {
+            drop_target: true,
+            ..BarDrag::default()
+        };
+        let scene = scene_dragging(&tray, Chevron::Closed, drag, None, None);
+        // Zone 830..906, highlight 40 px tall, centred.
+        assert_eq!(
+            shapes(&scene, DROP_BACKGROUND)[0].1,
+            rect(830.0, 4.0, 76.0, 40.0)
+        );
+        let idle = scene_with_chevron(&tray, Chevron::Closed, None, None);
+        assert!(shapes(&idle, DROP_BACKGROUND).is_empty());
+    }
+
+    #[test]
+    fn dragging_from_the_bar_shows_the_chevron_and_lights_it_as_a_target() {
+        let tray = [TrayButton { icon: None }];
+        let glyph_count = |scene: &Scene| {
+            texts(scene)
+                .into_iter()
+                .filter(|(text, _)| text == CHEVRON_UP)
+                .count()
+        };
+        let drag = BarDrag {
+            dragged: Some(0),
+            show_chevron: true,
+            ..BarDrag::default()
+        };
+        // Nothing hidden yet, but the ^ appears while an icon is dragged.
+        let shown = scene_dragging(&tray, Chevron::Hidden, drag, None, None);
+        assert_eq!(glyph_count(&shown), 1);
+        assert!(shapes(&shown, HOVER_BACKGROUND).is_empty());
+        let target = BarDrag {
+            chevron_target: true,
+            ..drag
+        };
+        let lit = scene_dragging(&tray, Chevron::Hidden, target, None, None);
+        assert_eq!(
+            shapes(&lit, HOVER_BACKGROUND)[0].1,
+            rect(854.0, 4.0, 24.0, 40.0)
+        );
     }
 
     /// The right side with these tray columns, the ^ button and the clock

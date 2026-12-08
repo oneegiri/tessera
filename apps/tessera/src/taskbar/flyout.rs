@@ -13,7 +13,7 @@ use tessera_ui::presenter::{DirectBackend, Presenter};
 use tessera_ui::scene::{DrawCommand, Rect, Scene};
 use tessera_win::message_loop::WindowId;
 use tessera_win::monitor::PixelRect;
-use tessera_win::window::{PreviousFocus, Window};
+use tessera_win::window::{MouseCapture, PreviousFocus, Window};
 
 /// Corner radius of a flyout, in DIPs (Windows 11 flyouts use 8).
 const RADIUS_DIP: f32 = 8.0;
@@ -27,7 +27,7 @@ const TRANSPARENT: Color = Color {
 /// Thin outline around the panel.
 const BORDER_COLOR: Color = Color::rgb(0x3F, 0x3F, 0x3F);
 /// Panel background.
-const PANEL_COLOR: Color = Color::rgb(0x2B, 0x2B, 0x2B);
+pub const PANEL_COLOR: Color = Color::rgb(0x2B, 0x2B, 0x2B);
 
 /// Starts a flyout's scene: transparent corners and a rounded panel with a
 /// thin outline filling the whole scene.
@@ -62,14 +62,25 @@ struct Surface {
     rect: PixelRect,
 }
 
+/// Whether and how a flyout is showing.
+#[derive(Default)]
+enum Shown {
+    /// Hidden.
+    #[default]
+    No,
+    /// Showing without keyboard focus (opened during a drag).
+    WithoutFocus,
+    /// Showing with keyboard focus; holds the window that had it before.
+    WithFocus(PreviousFocus),
+}
+
 /// A flyout's window.
 #[derive(Default)]
 pub struct FlyoutWindow {
     /// The window; `None` until first placed.
     surface: Option<Surface>,
-    /// The window that had keyboard focus before the flyout was shown;
-    /// `Some` exactly while shown.
-    previous_focus: Option<PreviousFocus>,
+    /// Whether it is showing.
+    shown: Shown,
 }
 
 impl FlyoutWindow {
@@ -132,14 +143,45 @@ impl FlyoutWindow {
     }
 
     /// Shows the window and gives it keyboard focus, remembering who had
-    /// it. Does nothing if already shown or never placed.
+    /// it. Also gives focus to a window shown without it. Does nothing if
+    /// it already has focus or was never placed.
     pub fn show(&mut self) {
-        if self.previous_focus.is_some() {
+        if matches!(self.shown, Shown::WithFocus(_)) {
             return;
         }
         if let Some(surface) = &self.surface {
-            self.previous_focus = Some(surface.presenter.backend().window().show_active());
+            self.shown = Shown::WithFocus(surface.presenter.backend().window().show_active());
         }
+    }
+
+    /// Shows the window without taking keyboard focus (while the user drags
+    /// something onto it). Does nothing if already shown or never placed.
+    pub fn show_without_focus(&mut self) {
+        if !matches!(self.shown, Shown::No) {
+            return;
+        }
+        if let Some(surface) = &self.surface {
+            surface.presenter.backend().window().show();
+            self.shown = Shown::WithoutFocus;
+        }
+    }
+
+    /// Sends every mouse event to this window until the guard is dropped
+    /// (see [`Window::capture_mouse`]); `None` before first use.
+    #[must_use]
+    pub fn capture_mouse(&self) -> Option<MouseCapture> {
+        self.surface
+            .as_ref()
+            .map(|surface| surface.presenter.backend().window().capture_mouse())
+    }
+
+    /// Windows' drag distance at this window's scaling (see
+    /// [`Window::drag_distance`]); `None` before first use.
+    #[must_use]
+    pub fn drag_distance(&self) -> Option<(u32, u32)> {
+        self.surface
+            .as_ref()
+            .map(|surface| surface.presenter.backend().window().drag_distance())
     }
 
     /// Hides the window. With `restore_focus`, the window that had focus
@@ -150,8 +192,9 @@ impl FlyoutWindow {
         if let Some(surface) = &self.surface {
             surface.presenter.backend().window().hide();
         }
-        let previous = self.previous_focus.take();
-        if restore_focus && let Some(previous) = previous {
+        if let Shown::WithFocus(previous) = std::mem::take(&mut self.shown)
+            && restore_focus
+        {
             previous.restore();
         }
     }

@@ -49,7 +49,7 @@ impl<T: Copy + PartialEq> PointerState<T> {
         hit: impl Fn(Point) -> Option<T>,
     ) -> Option<Click<T>> {
         match event {
-            PointerEvent::Move(point) => {
+            PointerEvent::Move(point) | PointerEvent::Hover(point) => {
                 self.position = Some(point);
                 None
             }

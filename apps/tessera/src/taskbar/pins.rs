@@ -8,19 +8,16 @@
 //! pinning and unpinning still work during that run, but nothing is saved.
 //!
 //! Every change is saved by [`PinSaver`] on a background thread, so a slow
-//! disk never stalls the bar. Saves are written in order; if several are
-//! waiting, only the newest is written.
+//! disk never stalls the bar.
 
 use std::path::{Path, PathBuf};
-use std::thread;
 
-use anyhow::Context;
-use crossbeam_channel::{Receiver, Sender};
 use tessera_config::pins::{PinEntry, PinsFile};
 use tessera_model::app_key::AppKey;
 use tessera_model::pins::{Pin, PinList};
 
 use super::icons::IconSource;
+use super::saver::FileSaver;
 
 /// The pins read at startup.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,15 +117,8 @@ pub fn icon_source(pin: &Pin) -> IconSource {
     }
 }
 
-/// Saves `pins.toml` on a background thread.
-///
-/// Dropping it closes the channel; the thread writes whatever is still
-/// queued and ends on its own (not joined, so shutdown never waits on the
-/// disk).
-pub struct PinSaver {
-    /// Files to write, oldest first.
-    files: Sender<PinsFile>,
-}
+/// Saves `pins.toml` on a background thread (see [`FileSaver`]).
+pub struct PinSaver(FileSaver<PinsFile>);
 
 impl PinSaver {
     /// Starts the saver thread for the file at `path`.
@@ -137,31 +127,12 @@ impl PinSaver {
     ///
     /// Fails if the thread can't be created.
     pub fn start(path: PathBuf) -> anyhow::Result<Self> {
-        let (tx, rx) = crossbeam_channel::unbounded();
-        thread::Builder::new()
-            .name("tessera-save".into())
-            .spawn(move || run_saver(&rx, &path))
-            .context("cannot start the pins saving thread")?;
-        Ok(Self { files: tx })
+        FileSaver::start(path).map(Self)
     }
 
     /// Queues `pins` to be written.
     pub fn save(&self, pins: &PinList) {
-        if self.files.send(to_file(pins)).is_err() {
-            tracing::warn!("pins saving thread has stopped; pins not saved");
-        }
-    }
-}
-
-/// The saver thread: write each file (only the newest of those waiting)
-/// until the channel closes.
-fn run_saver(files: &Receiver<PinsFile>, path: &Path) {
-    while let Ok(first) = files.recv() {
-        let newest = files.try_iter().last().unwrap_or(first);
-        match newest.save(path) {
-            Ok(()) => tracing::info!(count = newest.pins.len(), "pins saved"),
-            Err(error) => tracing::error!("saving the pins failed: {error:#}"),
-        }
+        self.0.save(to_file(pins));
     }
 }
 
@@ -276,7 +247,7 @@ mod tests {
         tx.send(to_file(&two)).unwrap();
         drop(tx);
         // Runs until the channel is empty and closed.
-        run_saver(&rx, &path);
+        super::super::saver::run_saver(&rx, &path);
         assert_eq!(load(&path).pins, two);
         let _ = std::fs::remove_dir_all(dir);
     }

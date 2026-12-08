@@ -263,6 +263,10 @@ pub enum WindowEvent {
     Deactivated,
     /// A key went down while a flyout had keyboard focus.
     KeyDown(VIRTUAL_KEY),
+    /// The window no longer holds the mouse (see
+    /// [`crate::window::Window::capture_mouse`]): it was released, or
+    /// another window or Windows itself took it.
+    CaptureLost,
 }
 
 /// A mouse button.
@@ -294,6 +298,9 @@ pub enum PointerEvent {
     Press(Point, MouseButton),
     /// A mouse button came up here.
     Release(Point, MouseButton),
+    /// The pointer rested here for the user's hover time (Windows' own
+    /// setting, used for tooltips). Reported again after the next move.
+    Hover(Point),
 }
 
 thread_local! {

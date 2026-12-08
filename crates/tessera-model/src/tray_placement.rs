@@ -138,6 +138,25 @@ pub fn parse_guid(text: &str) -> Option<u128> {
     Some(u128::from_le_bytes(bytes))
 }
 
+/// Writes a tray icon GUID (see [`parse_guid`]) as
+/// `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}`, upper case, the way Windows
+/// shows GUIDs.
+#[must_use]
+pub fn format_guid(guid: u128) -> String {
+    let bytes = guid.to_le_bytes();
+    let data1 = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let data2 = u16::from_le_bytes([bytes[4], bytes[5]]);
+    let data3 = u16::from_le_bytes([bytes[6], bytes[7]]);
+    let tail: String = bytes[10..]
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect();
+    format!(
+        "{{{data1:08X}-{data2:04X}-{data3:04X}-{:02X}{:02X}-{tail}}}",
+        bytes[8], bytes[9]
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,6 +306,14 @@ mod tests {
             parse_guid("ba82e2dc-f405-47ad-b032-cf0faa0e3933"),
             Some(guid)
         );
+    }
+
+    #[test]
+    fn guids_are_written_back_as_windows_shows_them() {
+        let text = "{BA82E2DC-F405-47AD-B032-CF0FAA0E3933}";
+        assert_eq!(format_guid(parse_guid(text).unwrap()), text);
+        let lower = parse_guid("{0000000a-000b-000c-0d0e-0f1011121314}").unwrap();
+        assert_eq!(format_guid(lower), "{0000000A-000B-000C-0D0E-0F1011121314}");
     }
 
     #[test]

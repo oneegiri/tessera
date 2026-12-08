@@ -24,8 +24,21 @@
 //! back with the sign. Fields beyond what an older app sent are read as
 //! zero. Decoding works on a plain byte slice, so it is safe code and unit
 //! tested.
+//!
+//! `Shell_NotifyIconGetRect` (an app asking where its icon is, to place its
+//! own pop-up) arrives the same way with `dwData` 3, once per corner:
+//!
+//! ```text
+//! offset  size  field
+//!      0     4  signature (0x34753423)
+//!      4     4  corner (1 = top-left, 2 = bottom-right)
+//!      8     4  size, then 4 bytes of padding
+//!     16     4  hWnd (32 bits)
+//!     20     4  uID
+//!     24    16  guidItem (all zeros: not used)
+//! ```
 
-use tessera_model::tray::{Balloon, IconFields, TrayCommand, TrayMessage};
+use tessera_model::tray::{Balloon, IconFields, RectCorner, TrayCommand, TrayMessage};
 
 /// First field of every tray request.
 const SIGNATURE: u32 = 0x3475_3423;
@@ -137,6 +150,58 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<TrayMessage, WireError> {
         show_tip: has(NIF_SHOWTIP),
     };
     Ok(TrayMessage { command, fields })
+}
+
+/// An app asking where its icon is (`Shell_NotifyIconGetRect`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IconQuery {
+    /// Which corner of the rectangle this message asks for.
+    pub corner: RectCorner,
+    /// The icon's window.
+    pub window: isize,
+    /// The icon's number.
+    pub id: u32,
+    /// The icon's GUID; `None` when the app left it all zeros.
+    pub guid: Option<u128>,
+}
+
+/// Offsets in the `Shell_NotifyIconGetRect` message (`dwData` 3):
+/// signature, corner (1 top-left, 2 bottom-right), size, padding, window
+/// (32 bits), number, GUID.
+const QUERY_CORNER: usize = 4;
+/// See [`QUERY_CORNER`].
+const QUERY_WINDOW: usize = 16;
+/// See [`QUERY_CORNER`].
+const QUERY_ID: usize = 20;
+/// See [`QUERY_CORNER`].
+const QUERY_GUID: usize = 24;
+/// Full size of the message.
+const QUERY_SIZE: usize = QUERY_GUID + 16;
+
+/// Decodes one icon position question.
+///
+/// # Errors
+///
+/// Returns [`WireError`] if the bytes aren't such a question.
+pub(crate) fn decode_icon_query(bytes: &[u8]) -> Result<IconQuery, WireError> {
+    if bytes.len() < QUERY_SIZE {
+        return Err(WireError::TooShort(bytes.len()));
+    }
+    let signature = u32_at(bytes, 0);
+    if signature != SIGNATURE {
+        return Err(WireError::Signature(signature));
+    }
+    let corner = match u32_at(bytes, QUERY_CORNER) {
+        1 => RectCorner::TopLeft,
+        2 => RectCorner::BottomRight,
+        other => return Err(WireError::Command(other)),
+    };
+    Ok(IconQuery {
+        corner,
+        window: handle_at(bytes, QUERY_WINDOW),
+        id: u32_at(bytes, QUERY_ID),
+        guid: guid_at(bytes, QUERY_GUID).filter(|&guid| guid != 0),
+    })
 }
 
 /// The little-endian `u32` at `offset`; 0 past the end of the message.
@@ -305,6 +370,46 @@ mod tests {
         let fields = decode(&bytes).unwrap().fields;
         assert_eq!(fields.tip.as_deref(), Some("Old app"));
         assert_eq!(fields.guid, None);
+    }
+
+    /// An icon position question for `corner` (1 or 2).
+    fn query(corner: u32) -> Vec<u8> {
+        let mut bytes = vec![0u8; QUERY_SIZE];
+        put_u32(&mut bytes, 0, SIGNATURE);
+        put_u32(&mut bytes, QUERY_CORNER, corner);
+        put_u32(&mut bytes, 8, 40);
+        bytes
+    }
+
+    #[test]
+    fn icon_position_questions_are_decoded() {
+        let mut bytes = query(2);
+        put_u32(&mut bytes, QUERY_WINDOW, 0xFFFF_FFF0);
+        put_u32(&mut bytes, QUERY_ID, 100);
+        let decoded = decode_icon_query(&bytes).unwrap();
+        assert_eq!(
+            decoded,
+            IconQuery {
+                corner: RectCorner::BottomRight,
+                window: -16,
+                id: 100,
+                guid: None,
+            }
+        );
+        bytes[QUERY_GUID..QUERY_GUID + 16].copy_from_slice(&[3; 16]);
+        put_u32(&mut bytes, QUERY_CORNER, 1);
+        let decoded = decode_icon_query(&bytes).unwrap();
+        assert_eq!(decoded.corner, RectCorner::TopLeft);
+        assert_eq!(decoded.guid, Some(u128::from_le_bytes([3; 16])));
+    }
+
+    #[test]
+    fn damaged_icon_position_questions_are_rejected() {
+        assert_eq!(decode_icon_query(&[0; 12]), Err(WireError::TooShort(12)));
+        let mut bytes = query(1);
+        put_u32(&mut bytes, 0, 0x1234);
+        assert_eq!(decode_icon_query(&bytes), Err(WireError::Signature(0x1234)));
+        assert_eq!(decode_icon_query(&query(5)), Err(WireError::Command(5)));
     }
 
     #[test]

@@ -15,7 +15,8 @@
 //! - [`calendar`]: dates and the clock flyout's month grid;
 //! - [`tray`]: the notification area's icon list;
 //! - [`tray_placement`]: which tray icons sit on the bar or in the hidden
-//!   panel.
+//!   panel;
+//! - [`tray_drag`]: dragging tray icons between the bar and the panel.
 #![forbid(unsafe_code)]
 
 pub mod app_key;
@@ -26,5 +27,6 @@ pub mod pin_import;
 pub mod pins;
 pub mod tasks;
 pub mod tray;
+pub mod tray_drag;
 pub mod tray_placement;
 pub mod window_filter;

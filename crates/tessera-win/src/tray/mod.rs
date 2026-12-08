@@ -37,7 +37,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use tessera_model::tray::{
-    IconFields, TrayCommand, TrayIcon, TrayIcons, TrayMouse, callback_messages,
+    IconFields, TrayCommand, TrayIcon, TrayIcons, TrayMouse, callback_messages, corner_reply,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
@@ -48,7 +48,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyIcon, DestroyWindow, FindWindowW, GetSystemMetrics,
     GetWindowThreadProcessId, HICON, HWND_BROADCAST, HWND_TOPMOST, IsWindow, MSGFLT_ALLOW,
     PostMessageW, RegisterClassExW, RegisterWindowMessageW, SM_CXDOUBLECLK, SM_CYDOUBLECLK,
-    SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageTimeoutW,
+    SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW,
     SendNotifyMessageW, SetWindowPos, WM_COMMAND, WM_COPYDATA, WNDCLASSEXW, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
@@ -62,6 +62,9 @@ use crate::monitor::PixelRect;
 
 /// `COPYDATASTRUCT::dwData` of a tray request (`Shell_NotifyIcon`).
 const COPYDATA_TRAY: usize = 1;
+/// `COPYDATASTRUCT::dwData` of an icon position question
+/// (`Shell_NotifyIconGetRect`).
+const COPYDATA_ICON_RECT: usize = 3;
 
 /// How long a message passed on to Explorer may take, in milliseconds.
 const FORWARD_TIMEOUT_MS: u32 = 500;
@@ -88,6 +91,9 @@ struct HostState {
     /// The number for the next copied picture (never reused, so a cached
     /// image can't be mistaken for a newer picture).
     next_picture: isize,
+    /// Where each shown icon is on screen, by (window, number), as the app
+    /// last reported it with [`TrayHost::set_icon_rects`].
+    icon_rects: Vec<((isize, u32), PixelRect)>,
 }
 
 impl HostState {
@@ -222,7 +228,7 @@ impl TrayHost {
         })
     }
 
-    /// The picture numbered `picture` (a [`TrayIcon::icon`]) as `size` ×
+    /// The picture numbered `picture` (a [`TrayIcon::icon`]) as `size` Ã—
     /// `size` pixels; `None` if it no longer exists or can't be read.
     #[must_use]
     pub fn picture(&self, picture: isize, size: u32) -> Option<Pixels> {
@@ -247,6 +253,39 @@ impl TrayHost {
             }
             removed
         })
+    }
+
+    /// Records where each shown icon is on screen, by (window, number), so
+    /// apps asking (`Shell_NotifyIconGetRect`) get an answer at once: the
+    /// question arrives inside the app's call and can't wait for the UI.
+    /// Icons left out are answered "not found".
+    pub fn set_icon_rects(&self, rects: Vec<((isize, u32), PixelRect)>) {
+        STATE.with_borrow_mut(|state| {
+            if let Some(state) = state.as_mut() {
+                state.icon_rects = rects;
+            }
+        });
+    }
+
+    /// Moves the tray window over the bar's new place, so apps that read
+    /// the taskbar's position from it place their windows next to the bar.
+    pub fn set_rect(&self, rect: PixelRect) {
+        // SAFETY: `self.hwnd` is a live window owned by this value; only
+        // its position and size change, not its place in the window order.
+        let moved = unsafe {
+            SetWindowPos(
+                self.hwnd,
+                None,
+                rect.x,
+                rect.y,
+                i32::try_from(rect.width).unwrap_or(i32::MAX),
+                i32::try_from(rect.height).unwrap_or(i32::MAX),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
+        if let Err(error) = moved {
+            tracing::warn!("cannot move the tray window with the bar: {error}");
+        }
     }
 
     /// Puts the tray window back in front of Explorer's. Call whenever
@@ -308,7 +347,11 @@ pub fn notify(icon: &TrayIcon, mouse: TrayMouse, at: ScreenPoint) {
         return;
     }
     let hwnd = to_hwnd(icon.window);
-    if mouse != TrayMouse::Move {
+    // Hovering (moves, the app's own pop-up) never needs the foreground.
+    if !matches!(
+        mouse,
+        TrayMouse::Move | TrayMouse::PopupOpen | TrayMouse::PopupClose
+    ) {
         let mut process = 0;
         // SAFETY: `process` is a live out-parameter; a closed window yields 0.
         unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut process)) };
@@ -410,6 +453,11 @@ unsafe extern "system" fn tray_proc(
             // SAFETY: for WM_COPYDATA, lParam points to a COPYDATASTRUCT
             // (and its data) that stays valid while the message is handled.
             let (kind, bytes) = unsafe { copy_data(lparam) };
+            // Only Tessera knows where its icons are; Explorer's hidden
+            // taskbar would answer with its own, wrong positions.
+            if kind == COPYDATA_ICON_RECT {
+                return answer_icon_query(bytes);
+            }
             let answer = (kind == COPYDATA_TRAY)
                 .then(|| handle_tray_request(bytes))
                 .flatten();
@@ -490,6 +538,45 @@ fn handle_tray_request(bytes: &[u8]) -> Option<LRESULT> {
         post_event_and_wake(LoopEvent::TrayChanged);
     }
     Some(LRESULT(isize::from(outcome.accepted)))
+}
+
+/// Answers an app asking where its icon is: one corner of the icon's
+/// rectangle on screen, or 0 ("not found") if the icon is unknown or not
+/// shown.
+fn answer_icon_query(bytes: &[u8]) -> LRESULT {
+    let query = match wire::decode_icon_query(bytes) {
+        Ok(query) => query,
+        Err(error) => {
+            tracing::debug!("ignoring an icon position question: {error}");
+            return LRESULT(0);
+        }
+    };
+    let rect = STATE.with_borrow(|state| {
+        let state = state.as_ref()?;
+        let icon = state.icons.named(query.window, query.id, query.guid)?;
+        state
+            .icon_rects
+            .iter()
+            .find(|(key, _)| *key == (icon.window, icon.id))
+            .map(|(_, rect)| *rect)
+    });
+    tracing::debug!(
+        window = query.window,
+        id = query.id,
+        corner = ?query.corner,
+        found = rect.is_some(),
+        "icon position question"
+    );
+    let Some(rect) = rect else {
+        return LRESULT(0);
+    };
+    let right = rect
+        .x
+        .saturating_add(i32::try_from(rect.width).unwrap_or(i32::MAX));
+    let bottom = rect
+        .y
+        .saturating_add(i32::try_from(rect.height).unwrap_or(i32::MAX));
+    LRESULT(corner_reply(query.corner, rect.x, rect.y, right, bottom))
 }
 
 /// Passes a message on to Explorer's taskbar window and returns its

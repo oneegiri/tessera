@@ -15,19 +15,21 @@ use std::sync::OnceLock;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY,
+    GetCapture, ReleaseCapture, SetCapture, TME_HOVER, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GetForegroundWindow,
-    GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, LoadCursorW, MA_ACTIVATE, MA_NOACTIVATE,
-    RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetForegroundWindow,
-    SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_ENDSESSION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE,
-    WM_TIMECHANGE, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    GetWindowLongPtrW, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, LoadCursorW, MA_ACTIVATE,
+    MA_NOACTIVATE, RegisterClassExW, SM_CXDRAG, SM_CYDRAG, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SetForegroundWindow, SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE,
+    WM_CAPTURECHANGED, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_POWERBROADCAST,
+    WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMECHANGE, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -45,6 +47,13 @@ pub(crate) const CLASS_NAME: PCWSTR = w!("TesseraSurface");
 /// The `windows` crate only exports it with the `Win32_UI_Controls` feature,
 /// which Tessera doesn't otherwise need.
 const WM_MOUSELEAVE: u32 = 0x02A3;
+
+/// Sent after `TrackMouseEvent(TME_HOVER)` when the pointer has rested on
+/// the window for the hover time (same feature caveat as above).
+const WM_MOUSEHOVER: u32 = 0x02A1;
+
+/// `dwHoverTime` meaning "the user's hover time setting".
+const HOVER_DEFAULT: u32 = 0xFFFF_FFFF;
 
 /// `WM_POWERBROADCAST` codes for "resumed from sleep" (the `windows` crate
 /// only exports them with the `Win32_System_Power` feature). Automatic
@@ -97,12 +106,44 @@ impl Window {
     ///
     /// Returns [`WindowError`] if the class or window can't be created.
     pub fn create_surface(rect: PixelRect) -> Result<Self, WindowError> {
+        Self::create_popup(
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            rect,
+        )
+    }
+
+    /// Creates a hidden tooltip window covering `rect` (screen pixels): like
+    /// [`Window::create_surface`], and also invisible to the mouse, so
+    /// pointing at it or clicking it reaches the window underneath.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WindowError`] if the class or window can't be created.
+    pub fn create_tooltip(rect: PixelRect) -> Result<Self, WindowError> {
+        // WS_EX_TRANSPARENT marks it for the window procedure's hit test
+        // (see WM_NCHITTEST there).
+        Self::create_popup(
+            WS_EX_NOREDIRECTIONBITMAP
+                | WS_EX_TOOLWINDOW
+                | WS_EX_TOPMOST
+                | WS_EX_NOACTIVATE
+                | WS_EX_TRANSPARENT,
+            rect,
+        )
+    }
+
+    /// Creates a hidden borderless popup with the extended style `ex_style`
+    /// covering `rect`.
+    fn create_popup(
+        ex_style: windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE,
+        rect: PixelRect,
+    ) -> Result<Self, WindowError> {
         register_class()?;
         // SAFETY: the class is registered, every pointer argument is a static
         // wide string or null, and no creation parameter is passed.
         let hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                ex_style,
                 CLASS_NAME,
                 w!("Tessera"),
                 WS_POPUP,
@@ -255,6 +296,59 @@ impl Window {
         // value (previous visibility) isn't needed.
         let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
     }
+
+    /// Sends every mouse event to this window until the returned guard is
+    /// dropped, even while the pointer is over another window (for drags
+    /// that cross windows). Positions are still given relative to this
+    /// window, so they can lie outside it or be negative.
+    ///
+    /// If something else takes the mouse away (another capture, a window
+    /// switch), the window reports [`WindowEvent::CaptureLost`].
+    #[must_use]
+    pub fn capture_mouse(&self) -> MouseCapture {
+        // SAFETY: `self.hwnd` is a live window owned by this value, created
+        // by this thread. The previous capture owner isn't needed.
+        let _ = unsafe { SetCapture(self.hwnd) };
+        MouseCapture(self.hwnd)
+    }
+
+    /// How far, in pixels at this window's scaling, the pointer must move
+    /// with a button held before it counts as a drag: the width and height
+    /// of a rectangle centred on the press point (the user's Windows
+    /// setting, 4 × 4 at 100% by default).
+    #[must_use]
+    pub fn drag_distance(&self) -> (u32, u32) {
+        let dpi = self.dpi();
+        // SAFETY: plain value arguments; returns 0 if the index were unknown.
+        let (width, height) = unsafe {
+            (
+                GetSystemMetricsForDpi(SM_CXDRAG, dpi),
+                GetSystemMetricsForDpi(SM_CYDRAG, dpi),
+            )
+        };
+        (
+            u32::try_from(width).unwrap_or(0),
+            u32::try_from(height).unwrap_or(0),
+        )
+    }
+}
+
+/// The mouse held by one window (see [`Window::capture_mouse`]). Dropping
+/// it gives the mouse back, unless another window has taken it meanwhile.
+#[derive(Debug)]
+pub struct MouseCapture(HWND);
+
+impl Drop for MouseCapture {
+    fn drop(&mut self) {
+        // SAFETY: no arguments; returns the window holding the mouse on
+        // this thread, or null.
+        let holder = unsafe { GetCapture() };
+        if holder == self.0 {
+            // SAFETY: releases this thread's own capture. Failure means it
+            // is already gone, which is fine.
+            let _ = unsafe { ReleaseCapture() };
+        }
+    }
 }
 
 /// The window that had keyboard focus before a flyout took it (see
@@ -363,13 +457,15 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            // Ask for WM_MOUSELEAVE once the pointer leaves. A request lasts
-            // until that message, so repeating it on every move is harmless.
+            // Ask for WM_MOUSELEAVE once the pointer leaves, and for
+            // WM_MOUSEHOVER once it rests for the user's hover time. Asking
+            // again on every move restarts the hover wait, so it only fires
+            // when the pointer really stops (as Windows' tooltips do).
             let mut track = TRACKMOUSEEVENT {
                 cbSize: u32::try_from(size_of::<TRACKMOUSEEVENT>()).unwrap_or(u32::MAX),
-                dwFlags: TME_LEAVE,
+                dwFlags: TME_LEAVE | TME_HOVER,
                 hwndTrack: hwnd,
-                dwHoverTime: 0,
+                dwHoverTime: HOVER_DEFAULT,
             };
             // SAFETY: `track` is a fully initialised local for a window this
             // procedure serves. Failure only means no leave notification.
@@ -381,6 +477,13 @@ unsafe extern "system" fn window_proc(
             post_pointer(window, PointerEvent::Leave);
             LRESULT(0)
         }
+        WM_MOUSEHOVER => {
+            post_pointer(window, PointerEvent::Hover(point_from(lparam)));
+            LRESULT(0)
+        }
+        // Tooltips are see-through for the mouse: the pointer and clicks
+        // reach whatever lies underneath.
+        WM_NCHITTEST if has_ex_style(hwnd, WS_EX_TRANSPARENT.0) => LRESULT(HTTRANSPARENT as isize),
         WM_LBUTTONDOWN => {
             post_pointer(
                 window,
@@ -411,6 +514,14 @@ unsafe extern "system" fn window_proc(
             );
             LRESULT(0)
         }
+        WM_CAPTURECHANGED => {
+            // lParam is the window taking the mouse; ours releasing it on
+            // purpose also lands here (with another or no window).
+            if lparam.0 != hwnd.0 as isize {
+                post_window(window, WindowEvent::CaptureLost);
+            }
+            LRESULT(0)
+        }
         WM_TIMECHANGE => {
             post_window(window, WindowEvent::TimeChanged);
             LRESULT(0)
@@ -433,9 +544,7 @@ unsafe extern "system" fn window_proc(
         // Clicking a shell surface must not take focus from the user's app;
         // flyouts (no WS_EX_NOACTIVATE) activate as usual.
         WM_MOUSEACTIVATE => {
-            // SAFETY: reads a style of the window this procedure serves.
-            let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
-            if ex_style & WS_EX_NOACTIVATE.0 as isize != 0 {
+            if has_ex_style(hwnd, WS_EX_NOACTIVATE.0) {
                 LRESULT(MA_NOACTIVATE as isize)
             } else {
                 LRESULT(MA_ACTIVATE as isize)
@@ -470,6 +579,14 @@ unsafe extern "system" fn window_proc(
         // SAFETY: forwarding the unmodified arguments Windows gave us.
         _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
     }
+}
+
+/// Whether `hwnd` (a window this procedure serves) has the extended style
+/// bits `style`.
+fn has_ex_style(hwnd: HWND, style: u32) -> bool {
+    // SAFETY: reads a style of a live window this procedure serves.
+    let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    ex_style & isize::try_from(style).unwrap_or(0) != 0
 }
 
 /// Queues a pointer event for `window`.

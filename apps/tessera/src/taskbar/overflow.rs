@@ -9,6 +9,11 @@
 //! the icons: it grows or shrinks as they come and go, and closes when the
 //! last one leaves.
 //!
+//! Icons can be dragged out onto the bar, and from the bar into the panel
+//! (see `super::tray_drag`). For the latter it opens without keyboard focus
+//! when the dragged icon hovers the ^ button, and takes focus once the icon
+//! is dropped in.
+//!
 //! Layout and drawing are pure functions ([`Layout`], [`panel_rect`],
 //! [`hit_test`], [`overflow_scene`]) so they are unit-tested;
 //! [`OverflowFlyout`] puts them on screen.
@@ -21,9 +26,10 @@ use tessera_ui::scene::{DrawCommand, Rect, Scene};
 use tessera_win::menu::ScreenPoint;
 use tessera_win::message_loop::{Point, PointerEvent, WindowId};
 use tessera_win::monitor::PixelRect;
+use tessera_win::window::MouseCapture;
 
 use super::bar::TrayButton;
-use super::flyout::{FlyoutWindow, push_panel};
+use super::flyout::{FlyoutWindow, PANEL_COLOR, push_panel};
 use super::pointer::{Click, PointerState};
 
 /// Most icons in one row.
@@ -57,6 +63,27 @@ const PRESSED_BACKGROUND: Color = Color {
     b: 0xFF,
     a: 0x0A,
 };
+/// Highlight over the cells while a dragged icon would land in the panel.
+const DROP_BACKGROUND: Color = Color {
+    r: 0xFF,
+    g: 0xFF,
+    b: 0xFF,
+    a: 0x10,
+};
+/// Veil of panel color drawn over the dragged icon, so it looks faded.
+const FADE_COLOR: Color = Color {
+    a: 0xB0,
+    ..PANEL_COLOR
+};
+
+/// How a drag of tray icons shows in the panel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PanelDrag {
+    /// The panel icon being dragged away (drawn faded).
+    pub dragged: Option<usize>,
+    /// Letting go now would move the dragged icon into the panel.
+    pub drop_target: bool,
+}
 
 /// Where everything goes in the panel, in whole pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -143,17 +170,35 @@ pub fn hit_test(layout: &Layout, count: usize, point: Point) -> Option<usize> {
 }
 
 /// What the panel looks like: the panel and each icon in its cell, with a
-/// highlight behind the hovered (or pressed) one.
+/// highlight behind the hovered (or pressed) one. During a drag, the cells
+/// are highlighted if the icon would land here, and the icon being dragged
+/// away is faded.
 #[must_use]
 pub fn overflow_scene(
     scale: Scale,
     icons: &[TrayButton],
     hovered: Option<usize>,
     pressed: Option<usize>,
+    drag: PanelDrag,
 ) -> Scene {
     let layout = Layout::new(scale, icons.len());
     let mut scene = Scene::new(layout.width, layout.height);
     push_panel(&mut scene, scale);
+    if drag.drop_target {
+        #[expect(clippy::cast_precision_loss, reason = "UI sizes are tiny")]
+        let (width, height) = (layout.width as f32, layout.height as f32);
+        let padding = layout.first_cell.x;
+        scene.push(DrawCommand::RoundedRect {
+            rect: Rect {
+                x: padding,
+                y: padding,
+                width: width - 2.0 * padding,
+                height: height - 2.0 * padding,
+            },
+            radius: scale.px(HIGHLIGHT_RADIUS_DIP),
+            color: DROP_BACKGROUND,
+        });
+    }
     let icon_side = whole_px(scale, ICON_DIP);
     for (index, button) in icons.iter().enumerate() {
         let cell = layout.cell(index);
@@ -183,6 +228,13 @@ pub fn overflow_scene(
                 color: PLACEHOLDER_COLOR,
             },
         });
+        if drag.dragged == Some(index) {
+            scene.push(DrawCommand::RoundedRect {
+                rect: icon,
+                radius: 0.0,
+                color: FADE_COLOR,
+            });
+        }
     }
     scene
 }
@@ -228,6 +280,8 @@ pub struct OverflowFlyout {
     placement: Option<Placement>,
     /// Mouse position and press over the panel.
     pointer: PointerState<usize>,
+    /// How a drag of tray icons shows in the panel.
+    drag: PanelDrag,
 }
 
 impl OverflowFlyout {
@@ -252,14 +306,96 @@ impl OverflowFlyout {
     /// Fails if there are no hidden icons, or the window can't be created,
     /// moved or drawn; the panel then stays closed.
     pub fn open(&mut self, bar: PixelRect, anchor: PixelRect, scale: Scale) -> anyhow::Result<()> {
+        self.open_with(bar, anchor, scale, true)
+    }
+
+    /// Opens the panel like [`OverflowFlyout::open`] but without taking
+    /// keyboard focus, for an icon being dragged onto the ^ button. Call
+    /// [`OverflowFlyout::take_focus`] once the icon is dropped in, so the
+    /// panel then closes like any other time.
+    ///
+    /// # Errors
+    ///
+    /// As [`OverflowFlyout::open`].
+    pub fn open_without_focus(
+        &mut self,
+        bar: PixelRect,
+        anchor: PixelRect,
+        scale: Scale,
+    ) -> anyhow::Result<()> {
+        self.open_with(bar, anchor, scale, false)
+    }
+
+    /// Gives an open panel keyboard focus (does nothing if it has it).
+    pub fn take_focus(&mut self) {
+        if self.is_open() {
+            self.window.show();
+        }
+    }
+
+    /// Opens the panel, with or without keyboard focus.
+    fn open_with(
+        &mut self,
+        bar: PixelRect,
+        anchor: PixelRect,
+        scale: Scale,
+        focus: bool,
+    ) -> anyhow::Result<()> {
         if self.icons.is_empty() {
             bail!("no hidden icons to show");
         }
         self.pointer = PointerState::default();
         let rect = self.place(bar, anchor, scale)?;
-        self.window.show();
-        tracing::info!(?rect, icons = self.icons.len(), "hidden icons opened");
+        if focus {
+            self.window.show();
+        } else {
+            self.window.show_without_focus();
+        }
+        tracing::info!(
+            ?rect,
+            icons = self.icons.len(),
+            focus,
+            "hidden icons opened"
+        );
         Ok(())
+    }
+
+    /// The open panel's place on screen, in pixels.
+    #[must_use]
+    pub fn screen_rect(&self) -> Option<PixelRect> {
+        self.placement.map(|placement| placement.rect)
+    }
+
+    /// Shows a drag of tray icons (see [`PanelDrag`]), redrawing if it
+    /// changed. A failed redraw is logged.
+    pub fn set_drag(&mut self, drag: PanelDrag) {
+        if drag == self.drag {
+            return;
+        }
+        self.drag = drag;
+        if let Err(error) = self.redraw() {
+            tracing::error!("redrawing the hidden icons failed: {error:#}");
+        }
+    }
+
+    /// Forgets the icon being held down, so letting go clicks nothing (a
+    /// drag started from it).
+    pub fn cancel_press(&mut self) {
+        self.pointer.cancel_press();
+    }
+
+    /// Sends every mouse event to the panel until the guard is dropped;
+    /// `None` before the panel was first opened.
+    #[must_use]
+    pub fn capture_mouse(&self) -> Option<MouseCapture> {
+        self.window.capture_mouse()
+    }
+
+    /// Windows' drag distance at the panel's scaling; `None` before the
+    /// panel was first opened.
+    #[must_use]
+    pub fn drag_distance(&self) -> Option<(u32, u32)> {
+        self.window.drag_distance()
     }
 
     /// Closes the panel. With `restore_focus`, the window that had focus
@@ -312,6 +448,28 @@ impl OverflowFlyout {
             self.icons.len(),
             point,
         )
+    }
+
+    /// Icon `index`'s cell on screen (tooltips open above it); `None` while
+    /// closed or if there is no such icon.
+    #[must_use]
+    pub fn cell_screen_rect(&self, index: usize) -> Option<PixelRect> {
+        let placement = self.placement?;
+        if index >= self.icons.len() {
+            return None;
+        }
+        let cell = Layout::new(placement.scale, self.icons.len()).cell(index);
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "cells are whole, positive and tiny"
+        )]
+        Some(PixelRect {
+            x: placement.rect.x + cell.x as i32,
+            y: placement.rect.y + cell.y as i32,
+            width: cell.width as u32,
+            height: cell.height as u32,
+        })
     }
 
     /// A position in the panel (window pixels) as a screen position.
@@ -388,6 +546,7 @@ impl OverflowFlyout {
             &self.icons,
             self.hovered(),
             self.pointer.pressed(),
+            self.drag,
         );
         self.window.present(&scene)
     }
@@ -533,7 +692,13 @@ mod tests {
 
     #[test]
     fn icons_are_drawn_centred_in_their_cells() {
-        let scene = overflow_scene(Scale::from_dpi(96), &icons(6), None, None);
+        let scene = overflow_scene(
+            Scale::from_dpi(96),
+            &icons(6),
+            None,
+            None,
+            PanelDrag::default(),
+        );
         let drawn = images(&scene);
         assert_eq!(drawn.len(), 6);
         assert_eq!(drawn[0], rect(20.0, 20.0, 16.0, 16.0));
@@ -547,6 +712,7 @@ mod tests {
             &[TrayButton { icon: None }],
             None,
             None,
+            PanelDrag::default(),
         );
         assert_eq!(
             shapes(&scene, PLACEHOLDER_COLOR),
@@ -555,21 +721,63 @@ mod tests {
     }
 
     #[test]
+    fn the_dragged_icon_is_drawn_faded() {
+        let drag = PanelDrag {
+            dragged: Some(1),
+            drop_target: false,
+        };
+        let scene = overflow_scene(Scale::from_dpi(96), &icons(3), None, None, drag);
+        // A veil over the second icon, drawn after (above) it.
+        assert_eq!(shapes(&scene, FADE_COLOR), [rect(60.0, 20.0, 16.0, 16.0)]);
+        let veil = scene
+            .commands
+            .iter()
+            .position(|command| matches!(command, DrawCommand::RoundedRect { color, .. } if *color == FADE_COLOR));
+        let icon = scene.commands.iter().rposition(
+            |command| matches!(command, DrawCommand::Image { rect, .. } if rect.x == 60.0),
+        );
+        assert!(veil > icon);
+    }
+
+    #[test]
+    fn a_panel_the_icon_would_land_in_is_highlighted() {
+        let drag = PanelDrag {
+            dragged: None,
+            drop_target: true,
+        };
+        let scene = overflow_scene(Scale::from_dpi(96), &icons(3), None, None, drag);
+        // The cells' area, inside the padding.
+        assert_eq!(
+            shapes(&scene, DROP_BACKGROUND),
+            [rect(8.0, 8.0, 120.0, 40.0)]
+        );
+        let idle = overflow_scene(
+            Scale::from_dpi(96),
+            &icons(3),
+            None,
+            None,
+            PanelDrag::default(),
+        );
+        assert!(shapes(&idle, DROP_BACKGROUND).is_empty());
+        assert!(shapes(&idle, FADE_COLOR).is_empty());
+    }
+
+    #[test]
     fn hovered_and_pressed_icons_get_highlights() {
         let scale = Scale::from_dpi(96);
-        let hovered = overflow_scene(scale, &icons(3), Some(1), None);
+        let hovered = overflow_scene(scale, &icons(3), Some(1), None, PanelDrag::default());
         assert_eq!(
             shapes(&hovered, HOVER_BACKGROUND),
             [rect(48.0, 8.0, 40.0, 40.0)]
         );
-        let pressed = overflow_scene(scale, &icons(3), Some(1), Some(1));
+        let pressed = overflow_scene(scale, &icons(3), Some(1), Some(1), PanelDrag::default());
         assert_eq!(
             shapes(&pressed, PRESSED_BACKGROUND),
             [rect(48.0, 8.0, 40.0, 40.0)]
         );
         assert!(shapes(&pressed, HOVER_BACKGROUND).is_empty());
         // Pressed, then slid off: looks released.
-        let slid_off = overflow_scene(scale, &icons(3), Some(2), Some(1));
+        let slid_off = overflow_scene(scale, &icons(3), Some(2), Some(1), PanelDrag::default());
         assert!(shapes(&slid_off, PRESSED_BACKGROUND).is_empty());
     }
 }

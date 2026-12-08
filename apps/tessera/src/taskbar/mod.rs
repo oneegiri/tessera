@@ -15,7 +15,10 @@
 //!   opens.
 //! - [`tray`]: the apps' tray icons, split between the bar and
 //!   [`overflow`], the hidden-icons panel behind the ^ button.
+//!   [`tray_drag`] moves icons between the two by dragging; [`tooltip`]
+//!   shows their tooltips.
 //! - [`flyout`]: the window and panel look shared by the flyouts.
+//! - [`saver`]: writes settings files on a background thread.
 //! - [`TaskbarApps`] ties them together for the UI thread: the buttons are
 //!   the pins merged with the running apps (`tessera_model::pins::merge`).
 
@@ -30,8 +33,11 @@ pub mod menu;
 pub mod overflow;
 pub mod pins;
 pub mod pointer;
+pub mod saver;
+pub mod tooltip;
 pub mod tracker;
 pub mod tray;
+pub mod tray_drag;
 
 use std::sync::Arc;
 
