@@ -19,6 +19,7 @@
 //!   shows their tooltips.
 //! - [`flyout`]: the window and panel look shared by the flyouts.
 //! - [`saver`]: writes settings files on a background thread.
+//! - [`network`]: the network indicator's state, from a watcher thread.
 //! - [`TaskbarApps`] ties them together for the UI thread: the buttons are
 //!   the pins merged with the running apps (`tessera_model::pins::merge`).
 
@@ -30,6 +31,7 @@ pub mod icons;
 pub mod import;
 pub mod launcher;
 pub mod menu;
+pub mod network;
 pub mod overflow;
 pub mod pins;
 pub mod pointer;

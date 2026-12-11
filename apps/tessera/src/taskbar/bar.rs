@@ -28,7 +28,10 @@ use tessera_win::message_loop::{Point, PointerEvent, WindowId};
 use tessera_win::monitor::{self, MonitorInfo, PixelRect};
 use tessera_win::window::{MouseCapture, Window};
 
+use tessera_model::network::NetworkIcon;
+
 use super::clock::ClockText;
+use super::network::{NetworkGlyphs, network_glyphs};
 use super::pointer::{Click, PointerState};
 
 /// Bar height in DIPs (Windows 11's taskbar is 48 DIPs tall).
@@ -65,8 +68,12 @@ const CLOCK_LINE_DIP: f32 = 16.0;
 const TRAY_SLOT_DIP: f32 = 24.0;
 /// Tray icon size in DIPs (Windows draws tray icons at 16 DIPs).
 const TRAY_ICON_DIP: f32 = 16.0;
-/// Gap between the tray icons and the clock, in DIPs.
+/// Gap between the network indicator and the clock, in DIPs.
 const TRAY_GAP_DIP: f32 = 4.0;
+/// Width of the network indicator's column, in DIPs.
+const NETWORK_SLOT_DIP: f32 = 32.0;
+/// Size of the network symbol, in DIPs (Windows draws status icons at 16).
+const NETWORK_TEXT_DIP: f32 = 16.0;
 /// Height of the running/active indicator, in DIPs.
 const INDICATOR_HEIGHT_DIP: f32 = 3.0;
 /// Gap between the indicator and the bottom of the highlight, in DIPs.
@@ -118,6 +125,11 @@ const FADE_COLOR: Color = Color {
     a: 0xB0,
     ..BAR_COLOR
 };
+/// Faint layer of the network symbol (the signal bars not received).
+const NETWORK_DIM_COLOR: Color = Color {
+    a: 0x50,
+    ..TEXT_COLOR
+};
 /// Indicator under the foreground app (until skins bring the accent color).
 const ACTIVE_INDICATOR_COLOR: Color = Color::rgb(0x4C, 0xC2, 0xFF);
 /// Indicator under other running apps.
@@ -125,11 +137,14 @@ const RUNNING_INDICATOR_COLOR: Color = Color::rgb(0x9D, 0x9D, 0x9D);
 
 /// Font family (present on both Windows 10 and 11; skins will choose later).
 const FONT_FAMILY: &str = "Segoe UI";
-/// Windows' symbol font, present on both Windows 10 and 11.
-const ICON_FONT: &str = "Segoe MDL2 Assets";
-/// The ^ glyph (ChevronUp in [`ICON_FONT`]).
+/// Windows 11's symbol font (the look of its own taskbar).
+pub const ICON_FONT_WIN11: &str = "Segoe Fluent Icons";
+/// Windows 10's symbol font (Windows 11 has it too). Both fonts use the
+/// same code points for the same symbols.
+pub const ICON_FONT_WIN10: &str = "Segoe MDL2 Assets";
+/// The ^ glyph (ChevronUp in the symbol fonts).
 const CHEVRON_UP: &str = "\u{E70E}";
-/// The v glyph (ChevronDown in [`ICON_FONT`]).
+/// The v glyph (ChevronDown in the symbol fonts).
 const CHEVRON_DOWN: &str = "\u{E70D}";
 /// Size of the ^ glyph, in DIPs.
 const CHEVRON_TEXT_DIP: f32 = 12.0;
@@ -150,6 +165,8 @@ pub enum Target {
     Tray(usize),
     /// The ^ button that opens the hidden-icons panel.
     Chevron,
+    /// The network indicator.
+    Network,
 }
 
 /// The ^ button that opens the hidden-icons panel.
@@ -201,6 +218,10 @@ pub struct BarContent<'a> {
     pub clock: &'a ClockText,
     /// A drag of tray icons in progress.
     pub drag: BarDrag,
+    /// The network indicator's symbols.
+    pub network: NetworkGlyphs,
+    /// Windows' symbol font for this Windows version.
+    pub icon_font: &'a str,
 }
 
 /// What one button shows.
@@ -270,11 +291,11 @@ pub fn tray_icon_size_px(scale: Scale) -> u32 {
 }
 
 /// The columns of `count` tray icons: full bar height, side by side, ending
-/// just left of the clock, on whole pixels.
+/// just left of the network indicator, on whole pixels.
 #[must_use]
 pub fn tray_slots(width: u32, height: u32, scale: Scale, count: usize) -> Vec<Rect> {
     let slot = whole_px(scale, TRAY_SLOT_DIP);
-    let end = clock_slot(width, height, scale).x - whole_px(scale, TRAY_GAP_DIP);
+    let end = network_slot(width, height, scale).x;
     #[expect(clippy::cast_precision_loss, reason = "sizes and counts are tiny")]
     let (height, count_f) = (height as f32, count as f32);
     let start = end - slot * count_f;
@@ -297,7 +318,7 @@ pub fn tray_slots(width: u32, height: u32, scale: Scale, count: usize) -> Vec<Re
 #[must_use]
 pub fn chevron_slot(width: u32, height: u32, scale: Scale, tray_count: usize) -> Rect {
     let slot = whole_px(scale, TRAY_SLOT_DIP);
-    let end = clock_slot(width, height, scale).x - whole_px(scale, TRAY_GAP_DIP);
+    let end = network_slot(width, height, scale).x;
     #[expect(clippy::cast_precision_loss, reason = "sizes and counts are tiny")]
     let (height, count) = (height as f32, tray_count as f32);
     Rect {
@@ -310,18 +331,34 @@ pub fn chevron_slot(width: u32, height: u32, scale: Scale, tray_count: usize) ->
 
 /// Where an icon dragged from the hidden panel can be dropped onto the bar:
 /// the tray icons, the ^ button and one more column left of it (so there is
-/// room even with no icons on the bar), up to the clock.
+/// room even with no icons on the bar), up to the network indicator.
 #[must_use]
 pub fn tray_drop_zone(width: u32, height: u32, scale: Scale, tray_count: usize) -> Rect {
     let slot = whole_px(scale, TRAY_SLOT_DIP);
     let left = (chevron_slot(width, height, scale, tray_count).x - slot).max(0.0);
-    let right = clock_slot(width, height, scale).x;
+    let right = network_slot(width, height, scale).x;
     #[expect(clippy::cast_precision_loss, reason = "sizes are tiny")]
     let height = height as f32;
     Rect {
         x: left,
         y: 0.0,
         width: (right - left).max(0.0),
+        height,
+    }
+}
+
+/// The network indicator's column: full bar height, just left of the
+/// clock (after a small gap), on whole pixels.
+#[must_use]
+pub fn network_slot(width: u32, height: u32, scale: Scale) -> Rect {
+    let slot = whole_px(scale, NETWORK_SLOT_DIP);
+    let end = clock_slot(width, height, scale).x - whole_px(scale, TRAY_GAP_DIP);
+    #[expect(clippy::cast_precision_loss, reason = "sizes are tiny")]
+    let height = height as f32;
+    Rect {
+        x: (end - slot).max(0.0),
+        y: 0.0,
+        width: slot,
         height,
     }
 }
@@ -361,13 +398,15 @@ pub struct RightSide<'a> {
     pub tray: &'a [Rect],
     /// The ^ button's column, if it is shown.
     pub chevron: Option<Rect>,
+    /// The network indicator's column.
+    pub network: Rect,
     /// The clock's column.
     pub clock: Rect,
 }
 
 /// What is under `point`: an app button (they win if a very narrow screen
 /// makes them overlap the tray or clock), else a tray icon, else the ^
-/// button, else the clock, else nothing.
+/// button, else the network indicator, else the clock, else nothing.
 #[must_use]
 pub fn hit_target(slots: &[Rect], right: RightSide<'_>, point: Point) -> Option<Target> {
     hit_test(slots, point)
@@ -379,6 +418,7 @@ pub fn hit_target(slots: &[Rect], right: RightSide<'_>, point: Point) -> Option<
                 .filter(|chevron| contains(chevron, point))
                 .map(|_| Target::Chevron)
         })
+        .or_else(|| contains(&right.network, point).then_some(Target::Network))
         .or_else(|| contains(&right.clock, point).then_some(Target::Clock))
 }
 
@@ -436,6 +476,7 @@ fn push_chevron(
     slot: &Rect,
     chevron: Chevron,
     state: ButtonState,
+    icon_font: &str,
 ) {
     let glyph = match chevron {
         Chevron::Hidden => return,
@@ -464,7 +505,7 @@ fn push_chevron(
         text: glyph.to_owned(),
         rect: *slot,
         align: TextAlign::Center,
-        font_family: ICON_FONT.to_owned(),
+        font_family: icon_font.to_owned(),
         size: scale.px(CHEVRON_TEXT_DIP),
         color: TEXT_COLOR,
     });
@@ -537,6 +578,48 @@ fn push_button(scene: &mut Scene, scale: Scale, slot: &Rect, button: &Button, st
         radius: height / 2.0,
         color,
     });
+}
+
+/// Draws the network indicator in `slot`: highlight (if any), then the
+/// faint full symbol, then the bars received.
+fn push_network(
+    scene: &mut Scene,
+    scale: Scale,
+    slot: &Rect,
+    glyphs: NetworkGlyphs,
+    state: ButtonState,
+    icon_font: &str,
+) {
+    let highlight_height = whole_px(scale, HIGHLIGHT_DIP);
+    let background = match state {
+        ButtonState::Pressed => Some(PRESSED_BACKGROUND),
+        ButtonState::Hovered => Some(HOVER_BACKGROUND),
+        ButtonState::Idle => None,
+    };
+    if let Some(color) = background {
+        scene.push(DrawCommand::RoundedRect {
+            rect: Rect {
+                y: ((slot.height - highlight_height) / 2.0).round(),
+                height: highlight_height,
+                ..*slot
+            },
+            radius: scale.px(HIGHLIGHT_RADIUS_DIP),
+            color,
+        });
+    }
+    let layers = [(glyphs.dim, NETWORK_DIM_COLOR), (glyphs.solid, TEXT_COLOR)];
+    for (glyph, color) in layers {
+        if let Some(glyph) = glyph {
+            scene.push(DrawCommand::Text {
+                text: glyph.to_owned(),
+                rect: *slot,
+                align: TextAlign::Center,
+                font_family: icon_font.to_owned(),
+                size: scale.px(NETWORK_TEXT_DIP),
+                color,
+            });
+        }
+    }
 }
 
 /// Draws the clock in `slot`: highlight (if any), then the time above the
@@ -619,6 +702,8 @@ pub fn bar_scene(
         chevron,
         clock,
         drag,
+        network,
+        icon_font,
     } = content;
     let chevron = if chevron == Chevron::Hidden && drag.show_chevron {
         Chevron::Closed
@@ -694,6 +779,15 @@ pub fn bar_scene(
         &chevron_slot(width, height, scale, tray.len()),
         chevron,
         chevron_state,
+        icon_font,
+    );
+    push_network(
+        &mut scene,
+        scale,
+        &network_slot(width, height, scale),
+        network,
+        state_of(Target::Network, hovered, pressed),
+        icon_font,
     );
     let clock_state = state_of(Target::Clock, hovered, pressed);
     push_clock(
@@ -732,17 +826,23 @@ pub struct TaskbarWindow {
     pointer: PointerState<Target>,
     /// A drag of tray icons in progress.
     drag: BarDrag,
+    /// The network indicator's symbols.
+    network: NetworkGlyphs,
+    /// Windows' symbol font for this Windows version.
+    icon_font: &'static str,
 }
 
 impl TaskbarWindow {
     /// Creates the bar on the primary monitor, reserves its strip of the
-    /// screen, draws its first frame and shows it.
+    /// screen, draws its first frame and shows it. `icon_font` is Windows'
+    /// symbol font for this version ([`ICON_FONT_WIN11`] or
+    /// [`ICON_FONT_WIN10`]).
     ///
     /// # Errors
     ///
     /// Fails if the monitor can't be described, the window can't be created
     /// or registered as an AppBar, or the first frame can't be drawn.
-    pub fn show() -> anyhow::Result<Self> {
+    pub fn show(icon_font: &'static str) -> anyhow::Result<Self> {
         let monitor = monitor::primary_monitor().context("cannot describe the primary monitor")?;
         let window =
             Window::create_surface(bar_rect(monitor)).context("cannot create the bar window")?;
@@ -761,6 +861,8 @@ impl TaskbarWindow {
             chevron: Chevron::Hidden,
             pointer: PointerState::default(),
             drag: BarDrag::default(),
+            network: network_glyphs(NetworkIcon::Offline),
+            icon_font,
         };
         bar.redraw().context("cannot draw the first frame")?;
         bar.presenter.backend().window().show();
@@ -998,6 +1100,21 @@ impl TaskbarWindow {
         self.redraw()
     }
 
+    /// Shows the network indicator for `icon`, redrawing only if its
+    /// symbols changed.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the bar can't be drawn.
+    pub fn set_network(&mut self, icon: NetworkIcon) -> anyhow::Result<()> {
+        let network = network_glyphs(icon);
+        if network == self.network {
+            return Ok(());
+        }
+        self.network = network;
+        self.redraw()
+    }
+
     /// Shows this clock text, redrawing only if it changed.
     ///
     /// # Errors
@@ -1084,6 +1201,7 @@ impl TaskbarWindow {
             tray,
             chevron: (self.chevron != Chevron::Hidden)
                 .then(|| chevron_slot(width, height, self.scale, tray.len())),
+            network: network_slot(width, height, self.scale),
             clock: clock_slot(width, height, self.scale),
         }
     }
@@ -1103,6 +1221,8 @@ impl TaskbarWindow {
             chevron: self.chevron,
             clock: &self.clock,
             drag: self.drag,
+            network: self.network,
+            icon_font: self.icon_font,
         };
         let scene = bar_scene(
             self.rect.width,
@@ -1158,6 +1278,8 @@ mod tests {
             chevron: Chevron::Hidden,
             clock: &ClockText::default(),
             drag: BarDrag::default(),
+            network: network_glyphs(NetworkIcon::Offline),
+            icon_font: ICON_FONT_WIN11,
         };
         bar_scene(
             width,
@@ -1193,12 +1315,33 @@ mod tests {
         hovered: Option<Target>,
         pressed: Option<Target>,
     ) -> Scene {
+        scene_full(
+            tray,
+            chevron,
+            drag,
+            network_glyphs(NetworkIcon::Offline),
+            hovered,
+            pressed,
+        )
+    }
+
+    /// Like [`scene_dragging`], with the network indicator showing `network`.
+    fn scene_full(
+        tray: &[TrayButton],
+        chevron: Chevron,
+        drag: BarDrag,
+        network: NetworkGlyphs,
+        hovered: Option<Target>,
+        pressed: Option<Target>,
+    ) -> Scene {
         let content = BarContent {
             buttons: &[],
             tray,
             chevron,
             clock: &clock_text(),
             drag,
+            network,
+            icon_font: ICON_FONT_WIN11,
         };
         bar_scene(1000, 48, Scale::from_dpi(96), content, hovered, pressed)
     }
@@ -1206,15 +1349,15 @@ mod tests {
     #[test]
     fn drop_zone_covers_tray_icons_chevron_and_one_more_column_up_to_the_clock() {
         let scale = Scale::from_dpi(96);
-        // Two icons from 854; ^ at 830; one more column from 806; clock at 906.
+        // Two icons from 822; ^ at 798; one more column from 774; network at 870.
         assert_eq!(
             tray_drop_zone(1000, 48, scale, 2),
-            rect(806.0, 0.0, 100.0, 48.0)
+            rect(774.0, 0.0, 96.0, 48.0)
         );
         // No icons on the bar: still room for a drop.
         assert_eq!(
             tray_drop_zone(1000, 48, scale, 0),
-            rect(854.0, 0.0, 52.0, 48.0)
+            rect(822.0, 0.0, 48.0, 48.0)
         );
     }
 
@@ -1231,7 +1374,7 @@ mod tests {
             shapes(&scene, FADE_COLOR),
             [(
                 shapes(&scene, FADE_COLOR)[0].0,
-                rect(882.0, 16.0, 16.0, 16.0)
+                rect(850.0, 16.0, 16.0, 16.0)
             )]
         );
         let placeholder = shapes(&scene, PLACEHOLDER_COLOR)[1].0;
@@ -1246,10 +1389,10 @@ mod tests {
             ..BarDrag::default()
         };
         let scene = scene_dragging(&tray, Chevron::Closed, drag, None, None);
-        // Zone 830..906, highlight 40 px tall, centred.
+        // Zone 798..870, highlight 40 px tall, centred.
         assert_eq!(
             shapes(&scene, DROP_BACKGROUND)[0].1,
-            rect(830.0, 4.0, 76.0, 40.0)
+            rect(798.0, 4.0, 72.0, 40.0)
         );
         let idle = scene_with_chevron(&tray, Chevron::Closed, None, None);
         assert!(shapes(&idle, DROP_BACKGROUND).is_empty());
@@ -1280,7 +1423,7 @@ mod tests {
         let lit = scene_dragging(&tray, Chevron::Hidden, target, None, None);
         assert_eq!(
             shapes(&lit, HOVER_BACKGROUND)[0].1,
-            rect(854.0, 4.0, 24.0, 40.0)
+            rect(822.0, 4.0, 24.0, 40.0)
         );
     }
 
@@ -1290,6 +1433,7 @@ mod tests {
         RightSide {
             tray,
             chevron,
+            network: network_slot(1000, 48, Scale::from_dpi(96)),
             clock: clock_slot(1000, 48, Scale::from_dpi(96)),
         }
     }
@@ -1297,15 +1441,15 @@ mod tests {
     #[test]
     fn chevron_sits_just_left_of_the_tray_icons() {
         let scale = Scale::from_dpi(96);
-        // Two tray icons start at 854.
+        // Two tray icons start at 822.
         assert_eq!(
             chevron_slot(1000, 48, scale, 2),
-            rect(830.0, 0.0, 24.0, 48.0)
+            rect(798.0, 0.0, 24.0, 48.0)
         );
-        // No icons on the bar: right before the 4 px gap to the clock.
+        // No icons on the bar: right before the network indicator.
         assert_eq!(
             chevron_slot(1000, 48, scale, 0),
-            rect(878.0, 0.0, 24.0, 48.0)
+            rect(846.0, 0.0, 24.0, 48.0)
         );
         let slot = chevron_slot(999, 61, Scale::from_dpi(120), 3);
         assert_eq!((slot.x.fract(), slot.width.fract()), (0.0, 0.0), "{slot:?}");
@@ -1316,14 +1460,14 @@ mod tests {
         let scale = Scale::from_dpi(96);
         let tray = tray_slots(1000, 48, scale, 1);
         let chevron = chevron_slot(1000, 48, scale, 1);
-        let at = Point { x: 860, y: 20 };
+        let at = Point { x: 828, y: 20 };
         assert_eq!(
             hit_target(&[], right(&tray, Some(chevron)), at),
             Some(Target::Chevron)
         );
         assert_eq!(hit_target(&[], right(&tray, None), at), None);
         assert_eq!(
-            hit_target(&[], right(&tray, Some(chevron)), Point { x: 880, y: 20 }),
+            hit_target(&[], right(&tray, Some(chevron)), Point { x: 848, y: 20 }),
             Some(Target::Tray(0))
         );
     }
@@ -1343,7 +1487,7 @@ mod tests {
         let closed = scene_with_chevron(&tray, Chevron::Closed, None, None);
         assert_eq!(
             glyphs(&closed),
-            [(CHEVRON_UP.to_owned(), rect(854.0, 0.0, 24.0, 48.0))]
+            [(CHEVRON_UP.to_owned(), rect(822.0, 0.0, 24.0, 48.0))]
         );
         assert!(shapes(&closed, ACTIVE_BACKGROUND).is_empty());
 
@@ -1351,13 +1495,13 @@ mod tests {
         assert_eq!(glyphs(&open)[0].0, CHEVRON_DOWN);
         assert_eq!(
             shapes(&open, ACTIVE_BACKGROUND)[0].1,
-            rect(854.0, 4.0, 24.0, 40.0)
+            rect(822.0, 4.0, 24.0, 40.0)
         );
 
         let hovered = scene_with_chevron(&tray, Chevron::Closed, Some(Target::Chevron), None);
         assert_eq!(
             shapes(&hovered, HOVER_BACKGROUND)[0].1,
-            rect(854.0, 4.0, 24.0, 40.0)
+            rect(822.0, 4.0, 24.0, 40.0)
         );
     }
 
@@ -1396,11 +1540,11 @@ mod tests {
     fn clock_shows_the_time_above_the_date_in_its_column() {
         let scene = scene_with(&[], None, None);
         let lines = texts(&scene);
-        // Hint text first, then the clock's two lines.
-        assert_eq!(lines.len(), 3);
-        assert_eq!(lines[1], ("14:35".to_owned(), rect(906.0, 8.0, 88.0, 16.0)));
+        // Hint text, the network symbol, then the clock's two lines.
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[2], ("14:35".to_owned(), rect(906.0, 8.0, 88.0, 16.0)));
         assert_eq!(
-            lines[2],
+            lines[3],
             ("07/12/2026".to_owned(), rect(906.0, 24.0, 88.0, 16.0))
         );
     }
@@ -1430,11 +1574,84 @@ mod tests {
     }
 
     #[test]
-    fn tray_icons_sit_side_by_side_just_left_of_the_clock() {
-        // Clock at 906; 4 px gap; two 24 px columns end at 902.
+    fn network_column_sits_just_left_of_the_clock_with_a_gap() {
+        // Clock at 906, 4 px gap, 32 px column.
+        assert_eq!(
+            network_slot(1000, 48, Scale::from_dpi(96)),
+            rect(870.0, 0.0, 32.0, 48.0)
+        );
+        let slot = network_slot(999, 61, Scale::from_dpi(120));
+        assert_eq!((slot.x.fract(), slot.width.fract()), (0.0, 0.0), "{slot:?}");
+    }
+
+    #[test]
+    fn pointer_over_the_network_column_hits_the_network_indicator() {
+        let at = |x| Point { x, y: 20 };
+        assert_eq!(
+            hit_target(&[], right(&[], None), at(871)),
+            Some(Target::Network)
+        );
+        assert_eq!(
+            hit_target(&[], right(&[], None), at(901)),
+            Some(Target::Network)
+        );
+        assert_eq!(hit_target(&[], right(&[], None), at(903)), None);
+    }
+
+    #[test]
+    fn network_symbols_are_drawn_faint_then_solid_in_the_network_column() {
+        let glyphs = NetworkGlyphs {
+            dim: Some("\u{E701}"),
+            solid: Some("\u{E873}"),
+        };
+        let scene = scene_full(&[], Chevron::Hidden, BarDrag::default(), glyphs, None, None);
+        let network: Vec<(String, Rect, Color, String)> = scene
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                DrawCommand::Text {
+                    text,
+                    rect,
+                    color,
+                    font_family,
+                    ..
+                } if font_family == ICON_FONT_WIN11 => {
+                    Some((text.clone(), *rect, *color, font_family.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        let column = rect(870.0, 0.0, 32.0, 48.0);
+        let font = ICON_FONT_WIN11.to_owned();
+        assert_eq!(
+            network,
+            [
+                (
+                    "\u{E701}".to_owned(),
+                    column,
+                    NETWORK_DIM_COLOR,
+                    font.clone()
+                ),
+                ("\u{E873}".to_owned(), column, TEXT_COLOR, font),
+            ]
+        );
+    }
+
+    #[test]
+    fn hovered_network_indicator_gets_a_highlight() {
+        let scene = scene_with(&[], Some(Target::Network), None);
+        assert_eq!(
+            shapes(&scene, HOVER_BACKGROUND)[0].1,
+            rect(870.0, 4.0, 32.0, 40.0)
+        );
+    }
+
+    #[test]
+    fn tray_icons_sit_side_by_side_just_left_of_the_network_indicator() {
+        // Network 870..902; two 24 px columns end at 870.
         assert_eq!(
             tray_slots(1000, 48, Scale::from_dpi(96), 2),
-            [rect(854.0, 0.0, 24.0, 48.0), rect(878.0, 0.0, 24.0, 48.0)]
+            [rect(822.0, 0.0, 24.0, 48.0), rect(846.0, 0.0, 24.0, 48.0)]
         );
         for slot in tray_slots(999, 61, Scale::from_dpi(120), 3) {
             assert_eq!(slot.x.fract(), 0.0, "{slot:?}");
@@ -1448,10 +1665,10 @@ mod tests {
         let tray = tray_slots(1000, 48, scale, 2);
         let right = right(&tray, None);
         let at = |x, y| Point { x, y };
-        assert_eq!(hit_target(&[], right, at(860, 20)), Some(Target::Tray(0)));
-        assert_eq!(hit_target(&[], right, at(901, 47)), Some(Target::Tray(1)));
+        assert_eq!(hit_target(&[], right, at(828, 20)), Some(Target::Tray(0)));
+        assert_eq!(hit_target(&[], right, at(869, 47)), Some(Target::Tray(1)));
         assert_eq!(hit_target(&[], right, at(904, 20)), None);
-        assert_eq!(hit_target(&[], right, at(850, 20)), None);
+        assert_eq!(hit_target(&[], right, at(818, 20)), None);
     }
 
     #[test]
@@ -1463,12 +1680,12 @@ mod tests {
             TrayButton { icon: None },
         ];
         let scene = scene_with(&tray, None, None);
-        assert_eq!(images(&scene)[0].1, rect(858.0, 16.0, 16.0, 16.0));
+        assert_eq!(images(&scene)[0].1, rect(826.0, 16.0, 16.0, 16.0));
         assert_eq!(
             shapes(&scene, PLACEHOLDER_COLOR),
             [(
                 shapes(&scene, PLACEHOLDER_COLOR)[0].0,
-                rect(882.0, 16.0, 16.0, 16.0)
+                rect(850.0, 16.0, 16.0, 16.0)
             )]
         );
     }
@@ -1479,12 +1696,12 @@ mod tests {
         let hovered = scene_with(&tray, Some(Target::Tray(1)), None);
         assert_eq!(
             shapes(&hovered, HOVER_BACKGROUND)[0].1,
-            rect(878.0, 4.0, 24.0, 40.0)
+            rect(846.0, 4.0, 24.0, 40.0)
         );
         let pressed = scene_with(&tray, Some(Target::Tray(0)), Some(Target::Tray(0)));
         assert_eq!(
             shapes(&pressed, PRESSED_BACKGROUND)[0].1,
-            rect(854.0, 4.0, 24.0, 40.0)
+            rect(822.0, 4.0, 24.0, 40.0)
         );
     }
 

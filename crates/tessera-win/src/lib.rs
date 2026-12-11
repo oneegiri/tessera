@@ -23,6 +23,7 @@ pub mod instance;
 pub mod menu;
 pub mod message_loop;
 pub mod monitor;
+pub mod network;
 pub mod shellhook;
 pub mod shortcuts;
 pub mod top_windows;

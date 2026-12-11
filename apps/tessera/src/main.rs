@@ -37,11 +37,12 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
-use taskbar::bar::{Target, TaskbarWindow};
+use taskbar::bar::{ICON_FONT_WIN10, ICON_FONT_WIN11, Target, TaskbarWindow};
 use taskbar::calendar::CalendarFlyout;
 use taskbar::clock::Clock;
 use taskbar::icons::IconWorker;
 use taskbar::launcher::Launcher;
+use taskbar::network::NetworkIndicator;
 use taskbar::overflow::OverflowFlyout;
 use taskbar::pins::PinSaver;
 use taskbar::saver::FileSaver;
@@ -164,23 +165,28 @@ fn run() -> anyhow::Result<()> {
     };
 
     match options.command {
-        Command::Run => run_shell(&dirs, started, options.safe_mode, None)?,
+        Command::Run => run_shell(&dirs, started, options.safe_mode, windows.is_win11(), None)?,
         Command::RestoreExplorer => {
             takeover::restore(&takeover::ExplorerTaskbar, &state_file)
                 .context("cannot restore the taskbar")?;
         }
         Command::DebugHideTest => run_hide_test(&state_file)?,
-        Command::DebugCrash => {
-            run_shell(&dirs, started, options.safe_mode, Some(CRASH_TEST_DELAY))?
-        }
+        Command::DebugCrash => run_shell(
+            &dirs,
+            started,
+            options.safe_mode,
+            windows.is_win11(),
+            Some(CRASH_TEST_DELAY),
+        )?,
     }
     tracing::info!("Tessera shell exiting");
     Ok(())
 }
 
 /// Runs the shell: Tessera's taskbar first, then Explorer's taskbar hidden,
-/// until the emergency hotkey is pressed. With `crash_after`, crashes on
-/// purpose once that time has passed (`--debug-crash`).
+/// until the emergency hotkey is pressed. `win11` picks Windows 11's symbol
+/// font. With `crash_after`, crashes on purpose once that time has passed
+/// (`--debug-crash`).
 ///
 /// # Errors
 ///
@@ -191,6 +197,7 @@ fn run_shell(
     dirs: &DataDirs,
     started: Instant,
     safe_mode: bool,
+    win11: bool,
     crash_after: Option<Duration>,
 ) -> anyhow::Result<()> {
     let state_file = dirs.state_file();
@@ -208,7 +215,12 @@ fn run_shell(
     if pins.first_run {
         pins.pins = taskbar::import::import_windows_pins(config.adapters.taskband_order);
     }
-    let mut bar = TaskbarWindow::show().context("cannot show Tessera's bar")?;
+    let icon_font = if win11 {
+        ICON_FONT_WIN11
+    } else {
+        ICON_FONT_WIN10
+    };
+    let mut bar = TaskbarWindow::show(icon_font).context("cannot show Tessera's bar")?;
     tracing::info!(
         elapsed_ms = started.elapsed().as_millis(),
         "first frame shown (budget: 300 ms)"
@@ -293,6 +305,8 @@ fn run_shell(
     let mut clock = Clock::new(config.clock.show_seconds);
     show_clock(&mut bar, &mut clock);
     let mut calendar = CalendarFlyout::default();
+    // Started after the bar is up: the first report arrives on a wake-up.
+    let mut network = NetworkIndicator::start(LoopWaker::current());
 
     message_loop::run(|event| {
         let flow = match event {
@@ -305,6 +319,11 @@ fn run_shell(
             LoopEvent::Wake => {
                 if apps.collect_icons() {
                     show_buttons(&mut bar, &apps);
+                }
+                if network.collect()
+                    && let Err(error) = bar.set_network(network.icon())
+                {
+                    tracing::error!("drawing the network icon failed: {error:#}");
                 }
                 Flow::Continue
             }
@@ -478,6 +497,8 @@ fn run_shell(
                                         toggle_overflow(&mut overflow, &bar);
                                     }
                                     (Target::Chevron, MouseButton::Right) => {}
+                                    // TODO: open Windows' list of networks (`ms-availablenetworks:`).
+                                    (Target::Network, _) => {}
                                 }
                             }
                         }

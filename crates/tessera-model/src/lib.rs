@@ -16,13 +16,15 @@
 //! - [`tray`]: the notification area's icon list;
 //! - [`tray_placement`]: which tray icons sit on the bar or in the hidden
 //!   panel;
-//! - [`tray_drag`]: dragging tray icons between the bar and the panel.
+//! - [`tray_drag`]: dragging tray icons between the bar and the panel;
+//! - [`network`]: the network indicator's connection and icon.
 #![forbid(unsafe_code)]
 
 pub mod app_key;
 pub mod calendar;
 pub mod click;
 pub mod menu;
+pub mod network;
 pub mod pin_import;
 pub mod pins;
 pub mod tasks;
